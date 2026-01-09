@@ -303,103 +303,177 @@ def _stream_prefix(model, prefix, args, device, state_in=None, gate_state=None):
 
 
 class DimensionPredictor:
-    """Predicts output grid dimensions based on basic affine relationships."""
+    """Predicts output grid dimensions using hypothesis testing across common ARC transformation rules."""
     
     def predict(self, train_pairs, test_input):
-        """
-        Analyze train pairs to deduce rule, then apply to test_input.
-        Returns: (height, width) tuple
-        """
+        def get_bbox_dim(grid):
+            ys, xs = np.where(grid != 0)
+            if len(ys) == 0: return (1, 1)
+            return (ys.max() - ys.min() + 1, xs.max() - xs.min() + 1)
+            
+        def get_count(grid):
+            return int(np.sum(grid != 0))
+
+        # 1. Check Fixed Dimensions
+        first_out = train_pairs[0][1].shape
+        if all(out.shape == first_out for inp, out in train_pairs):
+            return first_out
+            
+        # 2. Check Identity
+        if all(out.shape == inp.shape for inp, out in train_pairs):
+            return test_input.shape
+            
+        # 3. Check Transpose (Flip/Rotate)
+        if all(out.shape == (inp.shape[1], inp.shape[0]) for inp, out in train_pairs):
+            return (test_input.shape[1], test_input.shape[0])
+            
+        # 4. Check BBox (Crop to Content)
+        if all(out.shape == get_bbox_dim(inp) for inp, out in train_pairs):
+            return get_bbox_dim(test_input)
+            
+        # 5. Check Count (Count -> 1xN or Nx1)
+        # Metric: Height=1, Width=Count
+        if all(out.shape == (1, get_count(inp)) for inp, out in train_pairs):
+            c = get_count(test_input)
+            return (1, c if c > 0 else 1)
+            
+        # Metric: Height=Count, Width=1
+        if all(out.shape == (get_count(inp), 1) for inp, out in train_pairs):
+            c = get_count(test_input)
+            return (c if c > 0 else 1, 1)
+
+        # 6. Fallback: Affine Heuristic
         h_in_test, w_in_test = test_input.shape
-        
-        # Gather data
-        h_ratios = []
-        w_ratios = []
-        h_diffs = []
-        w_diffs = []
-        h_outs = []
-        w_outs = []
+        h_ratios, w_ratios, h_diffs, w_diffs = [], [], [], []
         
         for inp, out in train_pairs:
             hi, wi = inp.shape
             ho, wo = out.shape
-            
-            # Avoid divide by zero
             h_ratios.append(ho / hi if hi != 0 else 1.0)
             w_ratios.append(wo / wi if wi != 0 else 1.0)
             h_diffs.append(ho - hi)
             w_diffs.append(wo - wi)
-            h_outs.append(ho)
-            w_outs.append(wo)
-            
-        # Rule 1: Fixed Dimensions (e.g. always 3x3)
-        if len(set(h_outs)) == 1 and len(set(w_outs)) == 1:
-            return (h_outs[0], w_outs[0])
-            
-        # Rule 2: Identity / Fixed Ratio (e.g. factor 2x, 3x)
+
         avg_h_ratio = sum(h_ratios) / len(h_ratios)
         avg_w_ratio = sum(w_ratios) / len(w_ratios)
         if all(abs(r - avg_h_ratio) < 1e-4 for r in h_ratios) and all(abs(r - avg_w_ratio) < 1e-4 for r in w_ratios):
             return (round(h_in_test * avg_h_ratio), round(w_in_test * avg_w_ratio))
             
-        # Rule 3: Fixed Offset (e.g. +1 padding)
         avg_h_diff = sum(h_diffs) / len(h_diffs)
         avg_w_diff = sum(w_diffs) / len(w_diffs)
         if all(d == avg_h_diff for d in h_diffs) and all(d == avg_w_diff for d in w_diffs):
             return (h_in_test + int(avg_h_diff), w_in_test + int(avg_w_diff))
-            
-        # Fallback: Copy input dimensions (assume size invariance)
+
         return (h_in_test, w_in_test)
 
-class DimensionPredictor:
-    """Predicts output grid dimensions based on basic affine relationships."""
+
+class GeometricAligner:
+    """
+    Detects and applies geometric alignment (Flip/Rotate) to inputs so that Input matches Output.
+    """
+    def __init__(self):
+        self.transforms = {
+            "identity": lambda x: x,
+            "fliph": lambda x: np.flip(x, axis=0), # axis 0? usually (H, W). flip vertical axis? numpy axis 0 is rows. flipud.
+            "flipv": lambda x: np.flip(x, axis=1), # fliplr
+            "rot90": lambda x: np.rot90(x, k=1),
+            "rot180": lambda x: np.rot90(x, k=2),
+            "rot270": lambda x: np.rot90(x, k=3),
+            "transpose": lambda x: x.T,
+        }
+        self.best_transform = "identity"
+
+    def fit(self, train_pairs):
+        """
+        Find transform T such that T(Input) approximates Output best.
+        Metric: Fraction of matching non-zero pixels? Or Grid Shape Match?
+        Prioritize Shape Match first, then Content Match.
+        """
+        scores = {}
+        for name, fn in self.transforms.items():
+            valid_count = 0
+            match_score = 0
+            
+            for inp, out in train_pairs:
+                try:
+                    transformed = fn(inp)
+                except:
+                    continue
+                    
+                # 1. Shape Check
+                if transformed.shape != out.shape:
+                    continue
+                    
+                valid_count += 1
+                
+                # 2. Content Match
+                # Exact match?
+                if np.array_equal(transformed, out):
+                    match_score += 1.0
+                else:
+                    # Partial match?
+                    # Check overlap of non-zero masks?
+                    # Or just 0.5 for shape match?
+                    # Let's say shape match is baseline.
+                    match_score += 0.1
+                    
+            if valid_count == len(train_pairs):
+                scores[name] = match_score
+            else:
+                scores[name] = -1
+
+        # Pick best
+        # Sort by score desc, then by name preference (Identity > Flip > Rot)
+        # Python sort is stable.
+        best = max(scores.items(), key=lambda x: x[1])
+        if best[1] > 0:
+            self.best_transform = best[0]
+        else:
+            self.best_transform = "identity"
+            
+        return self.best_transform
+
+    def apply(self, task):
+        """Apply detected transform to ALL inputs in the task."""
+        fn = self.transforms[self.best_transform]
+        new_task = {"train": [], "test": [], "type": task.get("type", "")}
+        
+        for inp, out in task["train"]:
+            new_task["train"].append((fn(inp), out))
+            
+        for inp, out in task["test"]:
+            new_task["test"].append((fn(inp), out))
+            
+        return new_task
+
+
+def _compute_constrained_vocab(task, test_input=None):
+    """
+    Compute constrained vocabulary for generation.
     
-    def predict(self, train_pairs, test_input):
-        """
-        Analyze train pairs to deduce rule, then apply to test_input.
-        Returns: (height, width) tuple
-        """
-        h_in_test, w_in_test = test_input.shape
-        
-        # Gather data
-        h_ratios = []
-        w_ratios = []
-        h_diffs = []
-        w_diffs = []
-        h_outs = []
-        w_outs = []
-        
-        for inp, out in train_pairs:
-            hi, wi = inp.shape
-            ho, wo = out.shape
-            
-            # Avoid divide by zero
-            h_ratios.append(ho / hi if hi != 0 else 1.0)
-            w_ratios.append(wo / wi if wi != 0 else 1.0)
-            h_diffs.append(ho - hi)
-            w_diffs.append(wo - wi)
-            h_outs.append(ho)
-            w_outs.append(wo)
-            
-        # Rule 1: Fixed Dimensions (e.g. always 3x3)
-        if len(set(h_outs)) == 1 and len(set(w_outs)) == 1:
-            return (h_outs[0], w_outs[0])
-            
-        # Rule 2: Identity / Fixed Ratio (e.g. factor 2x, 3x)
-        avg_h_ratio = sum(h_ratios) / len(h_ratios)
-        avg_w_ratio = sum(w_ratios) / len(w_ratios)
-        if all(abs(r - avg_h_ratio) < 1e-4 for r in h_ratios) and all(abs(r - avg_w_ratio) < 1e-4 for r in w_ratios):
-            return (round(h_in_test * avg_h_ratio), round(w_in_test * avg_w_ratio))
-            
-        # Rule 3: Fixed Offset (e.g. +1 padding)
-        avg_h_diff = sum(h_diffs) / len(h_diffs)
-        avg_w_diff = sum(w_diffs) / len(w_diffs)
-        if all(d == avg_h_diff for d in h_diffs) and all(d == avg_w_diff for d in w_diffs):
-            return (h_in_test + int(avg_h_diff), w_in_test + int(avg_w_diff))
-            
-        # Fallback: Copy input dimensions (assume size invariance)
-        return (h_in_test, w_in_test)
-
+    If each training pair's output only uses colors from that same pair's input,
+    then we can constrain test output to only use colors from the test input.
+    
+    Args:
+        task: Task dictionary with 'train' pairs
+        test_input: The test input grid (numpy array)
+    
+    Returns:
+        list of allowed token IDs (0-9 range) or None if unconstrained
+    """
+    # Check per-example: does each output only use colors from its own input?
+    for inp_grid, out_grid in task["train"]:
+        inp_vocab = set(inp_grid.flatten().tolist())
+        out_vocab = set(out_grid.flatten().tolist())
+        if not out_vocab.issubset(inp_vocab):
+            # This example introduces new colors - no constraint
+            return None
+    
+    # All examples maintain input vocab - constrain test to test input vocab
+    if test_input is not None:
+        return sorted(list(set(test_input.flatten().tolist())))
+    else:
+        return None
 
 def _compute_arc_position_mapping(model, task, device):
     """
@@ -443,9 +517,11 @@ def _stream_generate_grid_structural(
     position_mapping=None,
     structural_boost=2.0,
     forced_dimensions=None,
+    constrained_vocab=None,  # List of allowed token IDs for cells, or None for 0-9
 ):
     """
     Generate grid with structural guidance from position mapping M and optional forced dimensions.
+    If constrained_vocab is provided, only those token IDs are allowed for cell generation.
     """
     if initial_logits is None:
         return None, prefix_cache, state_in, gate_state
@@ -526,9 +602,11 @@ def _stream_generate_grid_structural(
                     structural_boost,
                 ).unsqueeze(0)
         
-        # Determine strict vocab masking for cells (0-9)
+        # Determine allowed vocabulary for cells
+        # Use constrained vocab if provided, otherwise default to 0-9
+        allowed_tokens = constrained_vocab if constrained_vocab is not None else list(range(0, 10))
         tok = _sample_next_token_masked(
-            last_logits, list(range(0, 10)), temperature, top_k, generator
+            last_logits, allowed_tokens, temperature, top_k, generator
         )
         cells.append(tok)
 
@@ -920,6 +998,8 @@ def build_model(args, device):
             dropout=0.0,
             use_disentangled=getattr(args, 'use_disentangled', False),
             use_fast_weights=getattr(args, 'use_fast_weights', False),
+            use_encoder_decoder=getattr(args, 'use_encoder_decoder', False),
+            n_encoder_layers=getattr(args, 'n_encoder_layers', 2),
         )
         model = PPTransformerLM(cfg)
 
@@ -948,6 +1028,8 @@ def main():
     parser.add_argument("--arc_seed", type=int, default=0)
     parser.add_argument("--attempts", type=int, default=2)
     parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--progressive_temp", action="store_true", help="Increase temperature after 3 passes")
+    parser.add_argument("--geometric_align", action="store_true", help="Align inputs to outputs using geometric consistency")
     parser.add_argument("--top_k", type=int, default=10)
     parser.add_argument("--force_r", type=float, default=None)
     parser.add_argument("--output_csv", type=str, default="arc2_precision_analysis.csv")
@@ -959,6 +1041,7 @@ def main():
     parser.add_argument("--rumination_sweep", action="store_true", help="Run multiple rumination strategies on 1 task.")
     parser.add_argument("--use_train_data", action="store_true", help="Use arc2 train.bin from --data_dir instead of generated tasks.")
     parser.add_argument("--data_dir", type=str, default="data/arc2")
+
     parser.add_argument("--view_task", action="store_true", help="Print ARC task grids and per-pass predictions.")
     parser.add_argument("--view_task_clear", action="store_true", help="Clear screen between pass renders (Windows-friendly).")
     parser.add_argument("--view_task_no_color", action="store_true", help="Disable ANSI coloring in view mode.")
@@ -968,6 +1051,10 @@ def main():
     parser.add_argument("--use_fast_weights", action="store_true", default=True, help="Use Hebbian fast weights for in-context learning.")
     parser.add_argument("--use_structural_guidance", action="store_true", default=True, help="Use position mapping M to guide generation.")
     parser.add_argument("--structural_boost", type=float, default=2.0, help="Boost strength for structurally expected tokens.")
+    
+    # === ENCODER-DECODER ARCHITECTURE ===
+    parser.add_argument("--use_encoder_decoder", action="store_true", help="Use encoder-decoder architecture for bidirectional input processing.")
+    parser.add_argument("--n_encoder_layers", type=int, default=2, help="Number of bidirectional encoder layers.")
     
     args = parser.parse_args()
 
@@ -980,7 +1067,7 @@ def main():
     model = build_model(args, device)
     special = _arc2_special_tokens(args.vocab_size)
 
-    gen = _arc2_task_generator(args.vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS)
+    gen = _arc2_task_generator(args.vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS, return_name=True)
     train_data = None
     train_starts = None
     if args.use_train_data:
@@ -1005,6 +1092,7 @@ def main():
         args.view_task_clear = True
 
     for task_idx in range(args.arc_tasks):
+        current_task_type = "unknown"
         if train_data is not None:
             # Sample task-aligned window starting at TASK_START
             for _ in range(50):
@@ -1017,12 +1105,24 @@ def main():
                     break
             else:
                 task_tokens = train_data[start:end]
+            current_task_type = "train_sample"
         else:
-            task_tokens = next(gen)
+            task_tokens, current_task_type = next(gen)
+        
         tasks = _arc2_parse_tasks(task_tokens, args.vocab_size, args.arc_max_grid * args.arc_max_grid, max_tasks=1)
         if not tasks:
             continue
         task = tasks[0]
+        task["type"] = current_task_type
+        
+        # Geometric Alignment
+        align_transform = "none"
+        if args.geometric_align:
+            aligner = GeometricAligner()
+            align_transform = aligner.fit(task["train"])
+            if align_transform != "identity":
+                task = aligner.apply(task)
+        task["align_transform"] = align_transform
 
         if args.view_task:
             print("\n" + "=" * 60)
@@ -1074,6 +1174,10 @@ def main():
                 position_mapping = _compute_arc_position_mapping(model, task, device)
                 dim_predictor = DimensionPredictor()
                 forced_dims_pred = dim_predictor.predict(task['train'], test_inp)
+            
+            # Compute constrained vocabulary (only use colors from test input if pattern holds)
+            constrained_vocab = _compute_constrained_vocab(task, test_inp)
+            
             if args.model_type != "precision":
                 pass_count = 1
 
@@ -1181,6 +1285,8 @@ def main():
                                 top_k = 0
                             else:
                                 temperature = args.temperature
+                                if args.progressive_temp and p >= 3:
+                                    temperature += (p - 2) * 0.1
                                 top_k = args.top_k
 
                             generator = torch.Generator(device=device)
@@ -1204,6 +1310,7 @@ def main():
                                     position_mapping=position_mapping,
                                     structural_boost=getattr(args, 'structural_boost', 2.0),
                                     forced_dimensions=forced_dims_pred,
+                                    constrained_vocab=constrained_vocab,
                                 )
                             else:
                                 pred, _, state_out, gate_out = _stream_generate_grid(
@@ -1343,9 +1450,14 @@ def main():
                 signal_stats = {k: float("nan") for k in ["z2_out", "z2_in", "c_out", "c_in", "k_out", "k_in", "r_out", "r_in"]}
                 out_tokens = 0
 
+            gt_h, gt_w = gt.shape
             row = {
                 "task_idx": task_idx,
                 "pair_idx": pair_idx,
+                "task_type": task.get("type", "unknown"),
+                "align_transform": task.get("align_transform", "none"),
+                "gt_h": int(gt_h),
+                "gt_w": int(gt_w),
                 "output_tokens": int(out_tokens) if out_tokens is not None else 0,
                 "correct": int(matched),
                 "correct_initial": int(matched_initial),
@@ -1360,8 +1472,12 @@ def main():
                 row[f"pass{p_idx}_total_tokens"] = int(info["total_tokens"])
                 row[f"pass{p_idx}_token_acc"] = float(info["token_acc"])
                 pred = info["pred"]
-                row[f"pass{p_idx}_pred_h"] = int(pred.shape[0]) if pred is not None else -1
-                row[f"pass{p_idx}_pred_w"] = int(pred.shape[1]) if pred is not None else -1
+                ph = int(pred.shape[0]) if pred is not None else -1
+                pw = int(pred.shape[1]) if pred is not None else -1
+                row[f"pass{p_idx}_pred_h"] = ph
+                row[f"pass{p_idx}_pred_w"] = pw
+                row[f"pass{p_idx}_dim_correct"] = 1 if (ph == gt_h and pw == gt_w) else 0
+                
                 metrics = info.get("metrics", {})
                 for key, val in metrics.items():
                     if val is None:
@@ -1538,14 +1654,13 @@ def main():
                 except ValueError:
                     continue
         for p in range(max_pass + 1):
-            exact_key = f"pass{p}_exact"
-            tok_acc_key = f"pass{p}_token_acc"
-            exact_vals = [r[exact_key] for r in rows if exact_key in r]
-            tok_acc_vals = [r[tok_acc_key] for r in rows if tok_acc_key in r]
-            if exact_vals:
-                pass_summary[f"pass{p}_exact_rate"] = float(sum(exact_vals) / max(len(exact_vals), 1))
-            if tok_acc_vals:
-                pass_summary[f"pass{p}_token_acc"] = float(np.mean(tok_acc_vals))
+            exacts = [r.get(f"pass{p}_exact", 0) for r in rows]
+            token_accs = [r.get(f"pass{p}_token_acc", 0.0) for r in rows]
+            dims = [r.get(f"pass{p}_dim_correct", 0) for r in rows]
+            
+            pass_summary[f"pass{p}_exact_rate"] = float(sum(exacts) / total)
+            pass_summary[f"pass{p}_token_acc"] = float(sum(token_accs) / total)
+            pass_summary[f"pass{p}_dim_acc"] = float(sum(dims) / total)
 
     # === Correlation Analysis ===
     correlations = {}
@@ -1629,6 +1744,32 @@ def main():
                     if not np.isnan(c_d):
                         per_pass_correlations[f"pass{p}_delta_corr"] = float(c_d)
 
+    # === Task Type Analysis ===
+    type_stats = {}
+    if rows:
+        for r in rows:
+            tt = r.get("task_type", "unknown")
+            is_solved = r.get("selected_exact", 0) # Use selected exact (autonomous) or Vote? User wants "fails vs succeeds". Best is "Any pass exact" (oracle) which is r["correct"].
+            # Let's use Oracle Correct (matches 'solved' metric in summary)
+            is_solved = r.get("correct", 0)
+            
+            if tt not in type_stats:
+                type_stats[tt] = {"count": 0, "solved": 0, "dim_correct": 0, "total_dim": 0}
+            
+            type_stats[tt]["count"] += 1
+            type_stats[tt]["solved"] += is_solved
+            type_stats[tt]["total_dim"] += 1
+            if r.get("pass0_dim_correct", 0):
+                type_stats[tt]["dim_correct"] += 1
+    
+    type_summary = {}
+    for tt, stats in type_stats.items():
+        type_summary[tt] = {
+            "count": stats["count"],
+            "accuracy": float(stats["solved"] / max(stats["count"], 1)),
+            "dim_accuracy": float(stats["dim_correct"] / max(stats["total_dim"], 1))
+        }
+
     selected_solved = sum(r.get("selected_exact", 0) for r in rows)
     vote_solved = sum(r.get("vote_exact", 0) for r in rows)
     hybrid_solved = sum(r.get("hybrid_exact", 0) for r in rows)
@@ -1646,6 +1787,7 @@ def main():
         "pass_summary": pass_summary,
         "correlations": correlations,
         "per_pass_correlations": per_pass_correlations,
+        "type_summary": type_summary,
     }
     print(json.dumps(summary, indent=2))
 

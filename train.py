@@ -666,6 +666,8 @@ def train(args):
             n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model, dropout=0.0,
             use_disentangled=getattr(args, 'use_disentangled', False),
             use_fast_weights=getattr(args, 'use_fast_weights', False),
+            use_encoder_decoder=getattr(args, 'use_encoder_decoder', False),
+            n_encoder_layers=getattr(args, 'n_encoder_layers', 2),
         )
         model = PPTransformerLM(config)
     else:
@@ -865,6 +867,10 @@ if __name__ == '__main__':
     # === NEW: Relational Learning System ===
     parser.add_argument('--use_disentangled', action='store_true', help="Use disentangled content/position embeddings.")
     parser.add_argument('--use_fast_weights', action='store_true', help="Use Hebbian fast weights for in-context learning.")
+    
+    # === ENCODER-DECODER ARCHITECTURE ===
+    parser.add_argument('--use_encoder_decoder', action='store_true', help="Use encoder-decoder architecture for bidirectional input processing.")
+    parser.add_argument('--n_encoder_layers', type=int, default=2, help="Number of bidirectional encoder layers.")
     
     args = parser.parse_args()
     if args.dataset:

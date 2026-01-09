@@ -224,7 +224,7 @@ def _arc2_rule_compose(object_colors, min_size, max_size):
 
     return make_input, apply_rule
 
-def _arc2_task_generator(vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS):
+def _arc2_task_generator(vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS, return_name=False):
     tokens = _arc2_special_tokens(vocab_size)
     object_colors = list(range(1, 10))
     rule_fns = [
@@ -237,7 +237,8 @@ def _arc2_task_generator(vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS):
     ]
 
     while True:
-        make_input, apply_rule = random.choice(rule_fns)(object_colors, ARC2_MIN_GRID, ARC2_MAX_GRID)
+        rule_fn = random.choice(rule_fns)
+        make_input, apply_rule = rule_fn(object_colors, ARC2_MIN_GRID, ARC2_MAX_GRID)
         n_train = random.choice(ARC2_TRAIN_PAIRS)
         train_pairs = []
         for _ in range(n_train):
@@ -248,7 +249,11 @@ def _arc2_task_generator(vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS):
         test_out = apply_rule(test_inp)
         task_tokens = _arc2_serialize_task(train_pairs, (test_inp, test_out), tokens)
         if len(task_tokens) <= max_task_tokens:
-            yield task_tokens
+            if return_name:
+                rule_name = rule_fn.__name__.replace("_arc2_rule_", "")
+                yield task_tokens, rule_name
+            else:
+                yield task_tokens
 
 def generate_synthetic_data(vocab_size=32000, total_tokens=10_000_000, output_file="data.bin", complexity='medium', shift='normal'):
     """

@@ -105,6 +105,10 @@ class PPConfig:
     S0: float = 1.0                 # Structural noise baseline
     eta_S: float = 0.02             # Structural noise update rate
     alpha_struct: float = 0.5       # Weight for structural vs token surprise
+    
+    # === ENCODER-DECODER ARCHITECTURE ===
+    use_encoder_decoder: bool = False  # Enable encoder-decoder mode
+    n_encoder_layers: int = 2          # Number of bidirectional encoder layers
 
 
 @torch.jit.script
@@ -230,6 +234,123 @@ class MLP(nn.Module):
         x = self.drop(x)
         x = self.fc2(x)
         x = self.drop(x)
+        return x
+
+
+# ==============================================================================
+# ENCODER-DECODER COMPONENTS
+# ==============================================================================
+
+class BidirectionalSelfAttention(nn.Module):
+    """Self-attention without causal mask - sees all positions."""
+    
+    def __init__(self, cfg: PPConfig):
+        super().__init__()
+        assert cfg.d_model % cfg.n_heads == 0
+        self.cfg = cfg
+        self.d_head = cfg.d_model // cfg.n_heads
+        
+        self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model)
+        self.proj = nn.Linear(cfg.d_model, cfg.d_model)
+        self.attn_dropout = nn.Dropout(cfg.dropout)
+        self.resid_drop = nn.Dropout(cfg.dropout)
+    
+    def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        x: [B, T, D]
+        mask: Optional [B, T] boolean mask (True = attend, False = ignore)
+        returns: [B, T, D]
+        """
+        B, T, D = x.size()
+        H = self.cfg.n_heads
+        d_head = self.d_head
+        
+        qkv = self.qkv(x)
+        q, k, v = qkv.split(D, dim=2)
+        
+        q = q.view(B, T, H, d_head).transpose(1, 2)
+        k = k.view(B, T, H, d_head).transpose(1, 2)
+        v = v.view(B, T, H, d_head).transpose(1, 2)
+        
+        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(d_head))
+        
+        # Apply mask if provided (padding mask)
+        if mask is not None:
+            # mask: [B, T] -> [B, 1, 1, T] for broadcasting
+            mask = mask.unsqueeze(1).unsqueeze(2)
+            att = att.masked_fill(~mask, float('-inf'))
+        
+        att = F.softmax(att, dim=-1)
+        att = self.attn_dropout(att)
+        
+        y = att @ v
+        y = y.transpose(1, 2).contiguous().view(B, T, D)
+        y = self.resid_drop(self.proj(y))
+        
+        return y
+
+
+class CrossAttention(nn.Module):
+    """Cross-attention: decoder queries attend to encoder key/values."""
+    
+    def __init__(self, cfg: PPConfig):
+        super().__init__()
+        assert cfg.d_model % cfg.n_heads == 0
+        self.cfg = cfg
+        self.d_head = cfg.d_model // cfg.n_heads
+        
+        self.q_proj = nn.Linear(cfg.d_model, cfg.d_model)
+        self.kv_proj = nn.Linear(cfg.d_model, 2 * cfg.d_model)
+        self.out_proj = nn.Linear(cfg.d_model, cfg.d_model)
+        self.attn_dropout = nn.Dropout(cfg.dropout)
+        self.resid_drop = nn.Dropout(cfg.dropout)
+    
+    def forward(
+        self, 
+        x: torch.Tensor,           # decoder hidden: [B, T_dec, D]
+        encoder_out: torch.Tensor, # encoder output: [B, T_enc, D]
+        encoder_mask: Optional[torch.Tensor] = None  # [B, T_enc]
+    ) -> torch.Tensor:
+        B, T_dec, D = x.size()
+        _, T_enc, _ = encoder_out.size()
+        H = self.cfg.n_heads
+        d_head = self.d_head
+        
+        q = self.q_proj(x).view(B, T_dec, H, d_head).transpose(1, 2)
+        kv = self.kv_proj(encoder_out)
+        k, v = kv.split(D, dim=2)
+        k = k.view(B, T_enc, H, d_head).transpose(1, 2)
+        v = v.view(B, T_enc, H, d_head).transpose(1, 2)
+        
+        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(d_head))
+        
+        if encoder_mask is not None:
+            mask = encoder_mask.unsqueeze(1).unsqueeze(2)
+            att = att.masked_fill(~mask, float('-inf'))
+        
+        att = F.softmax(att, dim=-1)
+        att = self.attn_dropout(att)
+        
+        y = att @ v
+        y = y.transpose(1, 2).contiguous().view(B, T_dec, D)
+        y = self.resid_drop(self.out_proj(y))
+        
+        return y
+
+
+class EncoderBlock(nn.Module):
+    """Bidirectional encoder block: Self-Attention + FFN (no causal mask)."""
+    
+    def __init__(self, cfg: PPConfig):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(cfg.d_model)
+        self.ln2 = nn.LayerNorm(cfg.d_model)
+        self.attn = BidirectionalSelfAttention(cfg)
+        self.mlp = MLP(cfg)
+    
+    def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        x = x + self.attn(self.ln1(x), mask)
+        x = x + self.mlp(self.ln2(x))
         return x
 
 
@@ -427,6 +548,13 @@ class PPBlock(nn.Module):
         # Top-down predictors for sublayer updates
         self.pred_attn = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.pred_mlp = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        
+        # Optional cross-attention for encoder-decoder mode
+        self.cross_attn = None
+        self.ln_cross = None
+        if cfg.use_encoder_decoder:
+            self.cross_attn = CrossAttention(cfg)
+            self.ln_cross = nn.LayerNorm(cfg.d_model)
 
     def _gated_fuse(
         self,
@@ -531,7 +659,9 @@ class PPBlock(nn.Module):
         G_seq: torch.Tensor,             # [B,T,1]
         return_full_states: bool = False,
         force_r_value: Optional[float] = None,
-        state_in: Optional[Dict[str, Dict[str, torch.Tensor]]] = None
+        state_in: Optional[Dict[str, Dict[str, torch.Tensor]]] = None,
+        encoder_out: Optional[torch.Tensor] = None,  # [B, T_enc, D] for cross-attention
+        encoder_mask: Optional[torch.Tensor] = None   # [B, T_enc] mask
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, Dict[str, torch.Tensor]]]:
         B, T, _ = s.shape
         device = s.device
@@ -562,6 +692,10 @@ class PPBlock(nn.Module):
         if return_full_states:
             for k, v in aux_full.items():
                 aux_all[f"attn_{k}"] = v
+
+        # Cross-attention sublayer (encoder-decoder mode)
+        if self.cross_attn is not None and encoder_out is not None:
+            s = s + self.cross_attn(self.ln_cross(s), encoder_out, encoder_mask)
 
         # MLP sublayer
         x = self.ln2(s)
@@ -669,6 +803,15 @@ class PPTransformerLM(nn.Module):
 
         self.blocks = nn.ModuleList([PPBlock(cfg) for _ in range(cfg.n_layers)])
         self.ln_f = nn.LayerNorm(cfg.d_model)
+        
+        # === ENCODER (bidirectional) for encoder-decoder mode ===
+        self.encoder_blocks = None
+        self.ln_enc = None
+        if cfg.use_encoder_decoder:
+            self.encoder_blocks = nn.ModuleList([
+                EncoderBlock(cfg) for _ in range(cfg.n_encoder_layers)
+            ])
+            self.ln_enc = nn.LayerNorm(cfg.d_model)
 
         # lm_head - for disentangled, we only use content subspace for prediction
         if cfg.use_disentangled:
@@ -750,7 +893,9 @@ class PPTransformerLM(nn.Module):
         return_full_states: bool = False,
         force_r_value: Optional[float] = None,
         state_in: Optional[Tuple[Dict[str, Dict[str, torch.Tensor]], ...]] = None,
-        return_state: bool = False
+        return_state: bool = False,
+        encoder_out: Optional[torch.Tensor] = None,   # [B, T_enc, D] for cross-attention
+        encoder_mask: Optional[torch.Tensor] = None    # [B, T_enc] mask
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         B, T = idx.shape
         if T > self.cfg.max_seq_len:
@@ -784,6 +929,8 @@ class PPTransformerLM(nn.Module):
                 return_full_states=return_full_states,
                 force_r_value=force_r_value,
                 state_in=layer_state_in,
+                encoder_out=encoder_out,      # Pass encoder output for cross-attention
+                encoder_mask=encoder_mask,
             )
             if return_state:
                 state_out_all.append(layer_state_out)
@@ -828,6 +975,38 @@ class PPTransformerLM(nn.Module):
             self._fast_v.zero_()
         if hasattr(self, 'S'):
             self.S.fill_(self.cfg.S0)
+
+    def encode(
+        self, 
+        idx: torch.Tensor,               # [B, T_enc] input tokens
+        mask: Optional[torch.Tensor] = None  # [B, T_enc] attention mask
+    ) -> torch.Tensor:
+        """
+        Encode input with bidirectional attention (no causal mask).
+        Returns encoder output for decoder cross-attention.
+        """
+        if self.encoder_blocks is None:
+            raise RuntimeError("encode() called but use_encoder_decoder=False")
+        
+        B, T = idx.shape
+        pos = torch.arange(0, T, device=idx.device).unsqueeze(0)
+        
+        # Embedding (same as decoder)
+        if self.cfg.use_disentangled:
+            content = self.tok_emb(idx)
+            position = self.pos_emb(pos).expand(B, -1, -1)
+            h = torch.cat([content, position], dim=-1)
+        else:
+            h = self.tok_emb(idx) + self.pos_emb(pos)
+        h = self.drop(h)
+        
+        # Bidirectional encoder layers
+        for enc_block in self.encoder_blocks:
+            h = enc_block(h, mask)
+        
+        h = self.ln_enc(h)
+        return h
+
 
     def _init_fast_weights(self, device, dtype):
         """Lazily initialize fast weight tensors with correct shapes."""
