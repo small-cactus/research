@@ -11,6 +11,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 from sklearn.metrics import roc_auc_score
 from torch.cuda.amp import autocast
+from torch.nn.utils.rnn import pad_sequence
 
 # Import models
 from standard_transformer import StandardTransformer, StandardConfig
@@ -212,11 +213,11 @@ def _sample_next_token_masked(logits, allowed_ids, temperature, top_k, generator
     probs = F.softmax(masked_logits, dim=-1)
     return int(torch.multinomial(probs, num_samples=1, generator=generator).item())
 
-def _arc2_generate_grid(model, model_type, prefix_tokens, args, device, generator, temperature, top_k, state_in=None):
+def _arc2_generate_grid(model, model_type, prefix_tokens, args, device, generator, temperature, top_k, state_in=None, encoder_out=None, encoder_mask=None):
     context = torch.tensor(prefix_tokens, dtype=torch.long, device=device).unsqueeze(0)
     with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
         if model_type == "precision":
-            logits, _ = model(context, return_aux=False, return_full_states=False, force_r_value=args.force_r)
+            logits, _ = model(context, return_aux=False, return_full_states=False, force_r_value=args.force_r, encoder_out=encoder_out, encoder_mask=encoder_mask)
         else:
             logits, _ = model(context)
     h = _sample_next_token_masked(logits[:, -1, :], list(range(1, args.arc_max_grid + 1)), temperature, top_k, generator)
@@ -224,7 +225,7 @@ def _arc2_generate_grid(model, model_type, prefix_tokens, args, device, generato
 
     with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
         if model_type == "precision":
-            logits, _ = model(context, return_aux=False, return_full_states=False, force_r_value=args.force_r)
+            logits, _ = model(context, return_aux=False, return_full_states=False, force_r_value=args.force_r, encoder_out=encoder_out, encoder_mask=encoder_mask)
         else:
             logits, _ = model(context)
     w = _sample_next_token_masked(logits[:, -1, :], list(range(1, args.arc_max_grid + 1)), temperature, top_k, generator)
@@ -235,7 +236,7 @@ def _arc2_generate_grid(model, model_type, prefix_tokens, args, device, generato
     for _ in range(total):
         with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
             if model_type == "precision":
-                logits, _ = model(context, return_aux=False, return_full_states=False, force_r_value=args.force_r)
+                logits, _ = model(context, return_aux=False, return_full_states=False, force_r_value=args.force_r, encoder_out=encoder_out, encoder_mask=encoder_mask)
             else:
                 logits, _ = model(context)
         tok = _sample_next_token_masked(logits[:, -1, :], list(range(0, 10)), temperature, top_k, generator)
@@ -256,7 +257,7 @@ def _clone_cache(cache):
         out.append(cloned)
     return tuple(out)
 
-def _stream_prefix(model, prefix, args, device, state_in=None, gate_state=None):
+def _stream_prefix(model, prefix, args, device, state_in=None, gate_state=None, encoder_out=None, encoder_mask=None):
     if len(prefix) > args.block_size:
         prefix = prefix[-args.block_size:]
     x = torch.tensor(prefix, dtype=torch.long, device=device).unsqueeze(0)
@@ -267,11 +268,13 @@ def _stream_prefix(model, prefix, args, device, state_in=None, gate_state=None):
             state_in=state_in,
             gate_state=gate_state,
             force_r_value=args.force_r,
+            encoder_out=encoder_out,
+            encoder_mask=encoder_mask
         )
     last_logits = logits[:, -1, :]
     return cache, state_out, gate_state, last_logits
 
-def _stream_generate_grid(model, prefix_cache, state_in, gate_state, args, device, generator, temperature, top_k, initial_logits=None):
+def _stream_generate_grid(model, prefix_cache, state_in, gate_state, args, device, generator, temperature, top_k, initial_logits=None, encoder_out=None, encoder_mask=None):
     if initial_logits is None:
         return None, prefix_cache, state_in, gate_state
     last_logits = initial_logits
@@ -283,6 +286,8 @@ def _stream_generate_grid(model, prefix_cache, state_in, gate_state, args, devic
             state_in=state_in,
             gate_state=gate_state,
             force_r_value=args.force_r,
+            encoder_out=encoder_out,
+            encoder_mask=encoder_mask
         )
     last_logits = logits[:, -1, :]
     w = _sample_next_token_masked(last_logits, list(range(1, args.arc_max_grid + 1)), temperature, top_k, generator)
@@ -293,6 +298,8 @@ def _stream_generate_grid(model, prefix_cache, state_in, gate_state, args, devic
             state_in=state_in,
             gate_state=gate_state,
             force_r_value=args.force_r,
+            encoder_out=encoder_out,
+            encoder_mask=encoder_mask
         )
 
     cells = []
@@ -307,6 +314,8 @@ def _stream_generate_grid(model, prefix_cache, state_in, gate_state, args, devic
                 state_in=state_in,
                 gate_state=gate_state,
                 force_r_value=args.force_r,
+                encoder_out=encoder_out,
+                encoder_mask=encoder_mask
             )
         cells.append(tok)
 
@@ -336,8 +345,19 @@ def _arc2_eval_from_data(model, model_type, data, args, device, max_tasks):
         for test_inp, gt in task["test"]:
             total += 1
             prefix = _arc2_serialize_task_prefix(special, task["train"], test_inp)
+            
+            # Encoder-Decoder: compute encoder_out and use minimal decoder prompt
+            encoder_out = None
+            encoder_mask = None
+            dec_prefix = prefix  # Default: full prefix for standard model
+            if getattr(args, 'use_encoder_decoder', False) and model_type == "precision":
+                enc_t = torch.tensor(prefix, dtype=torch.long, device=device).unsqueeze(0)
+                with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+                    encoder_out = model.encode(enc_t)
+                dec_prefix = np.array([special["OUTPUT"]], dtype=np.int64)  # Decoder starts with OUTPUT
+            
             if model_type == "precision" and args.arc2_eval_passes > 1:
-                prefix_cache, prefix_state, prefix_gate, prefix_logits = _stream_prefix(model, prefix, args, device)
+                prefix_cache, prefix_state, prefix_gate, prefix_logits = _stream_prefix(model, dec_prefix, args, device, encoder_out=encoder_out, encoder_mask=encoder_mask)
                 prev_state = prefix_state
                 prev_gate = prefix_gate
                 exact = 0
@@ -350,7 +370,8 @@ def _arc2_eval_from_data(model, model_type, data, args, device, max_tasks):
                     else:
                         gate_in = {"bar": prev_gate["bar"], "prev_logp": None, "t": 0}
                         prefix_cache, prefix_state, prefix_gate, prefix_logits = _stream_prefix(
-                            model, prefix, args, device, state_in=prev_state, gate_state=gate_in
+                            model, dec_prefix, args, device, state_in=prev_state, gate_state=gate_in,
+                            encoder_out=encoder_out, encoder_mask=encoder_mask
                         )
                         gate_in = dict(prefix_gate)
                         state_in = prefix_state
@@ -377,6 +398,8 @@ def _arc2_eval_from_data(model, model_type, data, args, device, max_tasks):
                             temperature,
                             top_k,
                             initial_logits=logits_in,
+                            encoder_out=encoder_out,
+                            encoder_mask=encoder_mask
                         )
                         exact = int(pred is not None and pred.shape == gt.shape and np.array_equal(pred, gt))
                         if exact:
@@ -396,7 +419,7 @@ def _arc2_eval_from_data(model, model_type, data, args, device, max_tasks):
                         top_k = args.arc2_eval_top_k
                     generator = torch.Generator(device=device)
                     generator.manual_seed(args.arc2_eval_seed + attempt)
-                    pred = _arc2_generate_grid(model, model_type, prefix, args, device, generator, temperature, top_k)
+                    pred = _arc2_generate_grid(model, model_type, dec_prefix, args, device, generator, temperature, top_k, encoder_out=encoder_out, encoder_mask=encoder_mask)
                     exact = int(pred is not None and pred.shape == gt.shape and np.array_equal(pred, gt))
                     if exact:
                         break
@@ -432,26 +455,51 @@ def _arc2_calib_metrics_from_data(model, data, args, device, max_tasks):
         task = tasks[0]
         for test_inp, gt in task["test"]:
             prefix = _arc2_serialize_task_prefix(special, task["train"], test_inp)
-            full_seq = np.concatenate([prefix, np.array(_arc2_serialize_grid(gt), dtype=np.int64)])
-            if len(full_seq) > args.block_size:
-                full_seq = full_seq[-args.block_size:]
-            x = torch.tensor(full_seq, dtype=torch.long, device=device).unsqueeze(0)
-            with torch.no_grad():
-                with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
-                    logits, aux = model(x, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+            gt_tokens = np.array(_arc2_serialize_grid(gt), dtype=np.int64)
+            
+            use_enc_dec = getattr(args, 'use_encoder_decoder', False)
+            if use_enc_dec:
+                # Encoder-Decoder: split into encoder input and decoder input/target
+                enc_t = torch.tensor(prefix, dtype=torch.long, device=device).unsqueeze(0)
+                # Decoder input: [OUTPUT] + gt[:-1] (teacher forcing)
+                dec_inp = np.concatenate([[special["OUTPUT"]], gt_tokens[:-1]])
+                dec_t = torch.tensor(dec_inp, dtype=torch.long, device=device).unsqueeze(0)
+                # Decoder target: gt_tokens
+                targets = torch.tensor(gt_tokens, dtype=torch.long, device=device).unsqueeze(0)
+                
+                with torch.no_grad():
+                    with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+                        encoder_out = model.encode(enc_t)
+                        logits, aux = model(dec_t, encoder_out=encoder_out, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+                
+                # Create mask for output tokens only (all of decoder output)
+                mask = torch.ones(1, len(gt_tokens), dtype=torch.bool, device=device)
+                x = dec_t  # For z2 alignment
+            else:
+                # Standard autoregressive
+                full_seq = np.concatenate([prefix, gt_tokens])
+                if len(full_seq) > args.block_size:
+                    full_seq = full_seq[-args.block_size:]
+                x = torch.tensor(full_seq, dtype=torch.long, device=device).unsqueeze(0)
+                with torch.no_grad():
+                    with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+                        logits, aux = model(x, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+                
+                # Build output mask
+                mask = _arc2_loss_mask(full_seq, special, args.arc_max_grid)
+                mask = torch.tensor(mask, device=device).view(1, -1)[:, 1:].bool()
+                targets = x[:, 1:]
 
             z2 = aux.get("layer0_attn_z2")
             if z2 is None:
                 continue
-            z2 = z2[:, 1:, :].squeeze(-1)  # align with prediction positions
-            preds = torch.argmax(logits[:, :-1, :], dim=-1)
-            targets = x[:, 1:]
-
-            # Build output mask
-            mask = _arc2_loss_mask(full_seq, special, args.arc_max_grid)
-            mask = torch.tensor(mask, device=device).view(1, -1)[:, 1:].bool()
-            if mask.sum().item() == 0:
-                continue
+            
+            if use_enc_dec:
+                z2 = z2.squeeze(-1)  # [B, T_dec, 1] -> [B, T_dec]
+                preds = torch.argmax(logits, dim=-1)  # [B, T_dec]
+            else:
+                z2 = z2[:, 1:, :].squeeze(-1)  # align with prediction positions
+                preds = torch.argmax(logits[:, :-1, :], dim=-1)
 
             err = (preds != targets).float()[mask].detach().cpu().numpy().flatten()
             z2_vals = z2[mask].detach().cpu().numpy().flatten()
@@ -506,27 +554,46 @@ def _arc2_proxy_metrics_from_data(model, data, args, device, max_tasks):
         task = tasks[0]
         for test_inp, gt in task["test"]:
             prefix = _arc2_serialize_task_prefix(special, task["train"], test_inp)
-            full_seq = np.concatenate([prefix, np.array(_arc2_serialize_grid(gt), dtype=np.int64)])
-            if len(full_seq) > args.block_size:
-                full_seq = full_seq[-args.block_size:]
-            x = torch.tensor(full_seq, dtype=torch.long, device=device).unsqueeze(0)
-            with torch.no_grad():
-                with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
-                    logits, aux = model(x, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+            gt_tokens = np.array(_arc2_serialize_grid(gt), dtype=np.int64)
+            
+            use_enc_dec = getattr(args, 'use_encoder_decoder', False)
+            if use_enc_dec:
+                # Encoder-Decoder: split into encoder input and decoder input/target
+                enc_t = torch.tensor(prefix, dtype=torch.long, device=device).unsqueeze(0)
+                dec_inp = np.concatenate([[special["OUTPUT"]], gt_tokens[:-1]])
+                dec_t = torch.tensor(dec_inp, dtype=torch.long, device=device).unsqueeze(0)
+                targets = torch.tensor(gt_tokens, dtype=torch.long, device=device).unsqueeze(0)
+                
+                with torch.no_grad():
+                    with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+                        encoder_out = model.encode(enc_t)
+                        logits, aux = model(dec_t, encoder_out=encoder_out, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+                
+                mask = torch.ones(1, len(gt_tokens), dtype=torch.bool, device=device)
+                logits_t = logits
+            else:
+                # Standard autoregressive
+                full_seq = np.concatenate([prefix, gt_tokens])
+                if len(full_seq) > args.block_size:
+                    full_seq = full_seq[-args.block_size:]
+                x = torch.tensor(full_seq, dtype=torch.long, device=device).unsqueeze(0)
+                with torch.no_grad():
+                    with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+                        logits, aux = model(x, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+                
+                mask = _arc2_loss_mask(full_seq, special, args.arc_max_grid)
+                mask = torch.tensor(mask, device=device).view(1, -1)[:, 1:].bool()
+                targets = x[:, 1:]
+                logits_t = logits[:, :-1, :]
 
             z2 = aux.get("layer0_attn_z2")
             if z2 is None:
                 continue
-            z2 = z2[:, 1:, :].squeeze(-1)
-
-            # Output mask
-            mask = _arc2_loss_mask(full_seq, special, args.arc_max_grid)
-            mask = torch.tensor(mask, device=device).view(1, -1)[:, 1:].bool()
-            if mask.sum().item() == 0:
-                continue
-
-            targets = x[:, 1:]
-            logits_t = logits[:, :-1, :]
+            
+            if use_enc_dec:
+                z2 = z2.squeeze(-1)
+            else:
+                z2 = z2[:, 1:, :].squeeze(-1)
             loss_t = F.cross_entropy(logits_t.view(-1, logits_t.size(-1)), targets.view(-1), reduction='none').view(1, -1)
             nll = loss_t[mask].detach().cpu().numpy().flatten()
             z2_m = z2[mask].detach().cpu().numpy().flatten()
@@ -604,6 +671,95 @@ def get_batch_arc2(data, batch_size, block_size, device, special, max_grid, max_
             return x, y, mask
 
     return last_x, last_y, last_mask
+
+def get_batch_arc2_enc_dec(data, batch_size, block_size, device, special, max_grid, max_resample):
+    # Returns (enc_input, enc_mask, dec_input, dec_target)
+    # enc_input: [B, T_enc]
+    # dec_input: [B, T_dec]
+    # dec_target: [B, T_dec]
+    
+    starts = _arc2_task_start_indices(data, special)
+    if len(starts) == 0:
+        return None, None, None, None
+
+    enc_seqs = []
+    dec_inps = []
+    dec_tgts = []
+    
+    # Use a safe padding value (vocab_size - 10, assuming roughly safe below special tokens)
+    # special["PROMPT"] etc are at vocab-1...
+    # Let's use special["OUTPUT"] - 1 as padding
+    pad_val = special["OUTPUT"] - 1
+    
+    for _ in range(max_resample):
+        if len(enc_seqs) >= batch_size:
+             break
+        
+        s = int(np.random.choice(starts))
+        if s + ARC2_MAX_TASK_TOKENS >= len(data):
+            continue
+        
+        # Extract chunk
+        # Max reasonable length is block_size * 2 (context + target)
+        chunk = np.array(data[s : s + ARC2_MAX_TASK_TOKENS], copy=False)
+        
+        # Find TASK_END to clip
+        end_locs = np.where(chunk == special["TASK_END"])[0]
+        if len(end_locs) == 0: continue
+        task_end = end_locs[0]
+        chunk = chunk[:task_end+1]
+        
+        # Find TEST and OUTPUT
+        test_locs = np.where(chunk == special["TEST"])[0]
+        if len(test_locs) == 0: continue
+        test_idx = test_locs[0]
+        
+        out_locs = np.where(chunk[test_idx:] == special["OUTPUT"])[0]
+        if len(out_locs) == 0: continue
+        out_idx = test_idx + out_locs[0]
+        
+        # Encoder Input: Start ... OUTPUT
+        # We include OUTPUT so encoder knows "now predict".
+        enc_seq = chunk[:out_idx+1]
+        
+        # Decoder Target: Grid ... END
+        target_seq = chunk[out_idx+1:]
+        
+        if len(target_seq) == 0: continue
+        
+        # Decoder Input: OUTPUT + Grid[:-1]
+        # Standard AR shifting.
+        dec_inp = np.concatenate([[special["OUTPUT"]], target_seq[:-1]])
+        
+        # Crop to block_size if too long (though usually we want full task)
+        # If too long, maybe crop encoder start?
+        # For now assume block_size is large enough or we allow dynamic size.
+        
+        enc_seqs.append(torch.from_numpy(enc_seq.astype(np.int64)))
+        dec_inps.append(torch.from_numpy(dec_inp.astype(np.int64)))
+        dec_tgts.append(torch.from_numpy(target_seq.astype(np.int64)))
+        
+    if not enc_seqs:
+         return None, None, None, None
+         
+    enc_idx = pad_sequence(enc_seqs, batch_first=True, padding_value=pad_val)
+    dec_idx = pad_sequence(dec_inps, batch_first=True, padding_value=pad_val)
+    dec_tgt = pad_sequence(dec_tgts, batch_first=True, padding_value=-100)
+    
+    enc_mask = (enc_idx != pad_val)
+    
+    if device == 'cuda':
+         enc_idx = enc_idx.pin_memory().to(device, non_blocking=True)
+         dec_idx = dec_idx.pin_memory().to(device, non_blocking=True)
+         dec_tgt = dec_tgt.pin_memory().to(device, non_blocking=True)
+         enc_mask = enc_mask.pin_memory().to(device, non_blocking=True)
+    else:
+         enc_idx = enc_idx.to(device)
+         dec_idx = dec_idx.to(device)
+         dec_tgt = dec_tgt.to(device)
+         enc_mask = enc_mask.to(device)
+         
+    return enc_idx, enc_mask, dec_idx, dec_tgt
 
 @torch.no_grad()
 def estimate_loss(model, eval_iters, train_data, val_data, batch_size, block_size, device):
@@ -753,59 +909,93 @@ def train(args):
                 
         # Training step
         if use_arc2_mask:
-            X, Y, mask = get_batch_arc2(
-                train_data,
-                args.batch_size,
-                block_size,
-                device,
-                arc2_special,
-                args.arc_max_grid,
-                args.arc2_resample,
-            )
-            if X is None:
-                iter_num += 1
-                continue
-            do_calib = args.surprise_calib and (iter_num % args.surprise_calib_interval == 0)
-            if isinstance(model, PPTransformerLM):
-                with autocast(dtype=torch.bfloat16, enabled=use_bf16):
-                    logits, aux = model(
-                        X,
-                        return_aux=do_calib,
-                        return_full_states=do_calib,
-                        force_r_value=args.force_r,
-                    )
+            if args.use_encoder_decoder:
+                enc_idx, enc_mask, dec_idx, dec_tgt = get_batch_arc2_enc_dec(
+                    train_data,
+                    args.batch_size,
+                    block_size,
+                    device,
+                    arc2_special,
+                    args.arc_max_grid,
+                    args.arc2_resample,
+                )
+                if enc_idx is None:
+                    iter_num += 1
+                    continue
+                
+                do_calib = args.surprise_calib and (iter_num % args.surprise_calib_interval == 0)
+                if isinstance(model, PPTransformerLM):
+                    with autocast(dtype=torch.bfloat16, enabled=use_bf16):
+                        encoder_out = model.encode(enc_idx, mask=enc_mask)
+                        logits, aux = model(
+                            dec_idx,
+                            encoder_out=encoder_out,
+                            encoder_mask=enc_mask,
+                            return_aux=do_calib, # Simplified calib?
+                            return_full_states=do_calib,
+                        )
+                else:
+                    raise ValueError("Encoder-Decoder requires Precision Transformer")
+                
+                B, T, V = logits.shape
+                loss = F.cross_entropy(logits.view(-1, V), dec_tgt.view(-1))
+                
+                # Skipping complex surprise calibration for Enc-Dec initial test to minimize errors
+                
             else:
-                with autocast(dtype=torch.bfloat16, enabled=use_bf16):
-                    logits, aux = model(X)
-            B, T, V = logits.shape
-            loss_t = F.cross_entropy(logits.view(-1, V), Y.view(-1), reduction='none').view(B, T)
-            denom = mask.sum()
-            if denom.item() == 0:
-                iter_num += 1
-                continue
-            loss = (loss_t * mask).sum() / denom
-            if do_calib and isinstance(model, PPTransformerLM):
-                z2 = aux.get("layer0_attn_z2")
-                if z2 is not None:
-                    z2 = z2[:, 1:, :].squeeze(-1)
-                    preds = torch.argmax(logits[:, :-1, :], dim=-1)
-                    targets = Y[:, :-1]
-                    err = (preds != targets).float()
-                    m = mask[:, :-1].bool()
-                    if m.sum().item() > 0:
-                        if args.surprise_calib_max_tokens is not None:
-                            idx = m.nonzero(as_tuple=False)
-                            if idx.size(0) > args.surprise_calib_max_tokens:
-                                sel = torch.randperm(idx.size(0), device=idx.device)[:args.surprise_calib_max_tokens]
-                                idx = idx[sel]
-                            z2_m = z2[idx[:, 0], idx[:, 1]]
-                            err_m = err[idx[:, 0], idx[:, 1]]
-                        else:
-                            z2_m = z2[m]
-                            err_m = err[m]
-                        logits_err = args.surprise_calib_scale * (z2_m + args.surprise_calib_bias)
-                        calib_loss = F.binary_cross_entropy_with_logits(logits_err, err_m)
-                        loss = loss + args.surprise_calib_weight * calib_loss
+                X, Y, mask = get_batch_arc2(
+                    train_data,
+                    args.batch_size,
+                    block_size,
+                    device,
+                    arc2_special,
+                    args.arc_max_grid,
+                    args.arc2_resample,
+                )
+                if X is None:
+                    iter_num += 1
+                    continue
+                do_calib = args.surprise_calib and (iter_num % args.surprise_calib_interval == 0)
+                if isinstance(model, PPTransformerLM):
+                    with autocast(dtype=torch.bfloat16, enabled=use_bf16):
+                        logits, aux = model(
+                            X,
+                            return_aux=do_calib,
+                            return_full_states=do_calib,
+                            force_r_value=args.force_r,
+                        )
+                else:
+                    with autocast(dtype=torch.bfloat16, enabled=use_bf16):
+                        logits, aux = model(X)
+                B, T, V = logits.shape
+                loss_t = F.cross_entropy(logits.view(-1, V), Y.view(-1), reduction='none').view(B, T)
+                denom = mask.sum()
+                if denom.item() == 0:
+                    iter_num += 1
+                    continue
+                loss = (loss_t * mask).sum() / denom
+                if do_calib and isinstance(model, PPTransformerLM):
+                    z2 = aux.get("layer0_attn_z2")
+                    if z2 is not None:
+                        z2 = z2[:, 1:, :].squeeze(-1)
+                        preds = torch.argmax(logits[:, :-1, :], dim=-1)
+                        targets = Y[:, :-1]
+                        err = (preds != targets).float()
+                        m = mask[:, :-1].bool()
+                        if m.sum().item() > 0:
+                            if args.surprise_calib_max_tokens is not None:
+                                idx = m.nonzero(as_tuple=False)
+                                if idx.size(0) > args.surprise_calib_max_tokens:
+                                    sel = torch.randperm(idx.size(0), device=idx.device)[:args.surprise_calib_max_tokens]
+                                    idx = idx[sel]
+                                z2_m = z2[idx[:, 0], idx[:, 1]]
+                                err_m = err[idx[:, 0], idx[:, 1]]
+                            else:
+                                z2_m = z2[m]
+                                err_m = err[m]
+                            logits_err = args.surprise_calib_scale * (z2_m + args.surprise_calib_bias)
+                            calib_loss = F.binary_cross_entropy_with_logits(logits_err, err_m)
+                            loss = loss + args.surprise_calib_weight * calib_loss
         else:
             X, Y = get_batch(train_data, args.batch_size, block_size, device)
             if isinstance(model, PPTransformerLM):

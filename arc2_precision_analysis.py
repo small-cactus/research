@@ -2,13 +2,28 @@ import os
 import sys
 import argparse
 import json
+import csv
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 from standard_transformer import StandardTransformer, StandardConfig
 from precision_transformer import PPTransformerLM, PPConfig
-from generate_data import _arc2_task_generator, ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
+from generate_data import (
+    _arc2_task_generator, 
+    ARC2_MAX_TASK_TOKENS, 
+    ARC2_MAX_GRID,
+    _arc2_rule_recolor,
+    _arc2_rule_flip,
+    _arc2_rule_translate,
+    _arc2_rule_crop,
+    _arc2_rule_count_line,
+    _arc2_rule_compose,
+    ARC2_MIN_GRID,
+    ARC2_TRAIN_PAIRS,
+    _arc2_serialize_task,
+)
+import random
 
 
 def _arc2_special_tokens(vocab_size):
@@ -501,6 +516,153 @@ def _compute_arc_position_mapping(model, task, device):
     return model.compute_position_mapping(train_inputs, train_outputs)
 
 
+def _arc2_benchmark_generator(vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS):
+    """
+    Generates exactly one task of each available type with a fixed seed.
+    Useful for consistent benchmarking.
+    """
+    # Fix seed for consistency
+    random.seed(42)
+    np.random.seed(42)
+    
+    tokens = _arc2_special_tokens(vocab_size)
+    object_colors = list(range(1, 10))
+    rule_fns = [
+        _arc2_rule_recolor,
+        _arc2_rule_flip,
+        _arc2_rule_translate,
+        _arc2_rule_crop,
+        _arc2_rule_count_line,
+        _arc2_rule_compose,
+    ]
+    
+    print("[Benchmark] Generating 1 task of each type with fixed seed 42...")
+    
+    for rule_fn in rule_fns:
+        rule_name = rule_fn.__name__.replace("_arc2_rule_", "")
+        
+        # Retry until we get a valid task under max token length
+        while True:
+            make_input, apply_rule = rule_fn(object_colors, ARC2_MIN_GRID, ARC2_MAX_GRID)
+            n_train = random.choice(ARC2_TRAIN_PAIRS)
+            train_pairs = []
+            for _ in range(n_train):
+                inp = make_input()
+                out = apply_rule(inp)
+                train_pairs.append((inp, out))
+            test_inp = make_input()
+            test_out = apply_rule(test_inp)
+            task_tokens = _arc2_serialize_task(train_pairs, (test_inp, test_out), tokens)
+            
+            if len(task_tokens) <= max_task_tokens:
+                print(f"[Generator] Yielding {rule_name} (Tokens: {len(task_tokens)})")
+                yield task_tokens, rule_name
+                break
+
+
+
+                
+def _generate_grid_z2_bruteforce(
+    model,
+    prefix_tokens,
+    forced_dims,
+    args,
+    device,
+    constrained_vocab=None,
+    special=None,
+):
+    """
+    Z2-guided brute force generation:
+    For each cell position, try all candidate tokens and select the one with lowest z2.
+    
+    Args:
+        model: PPTransformerLM
+        prefix_tokens: np.array of prefix tokens (context)
+        forced_dims: (h, w) tuple for output dimensions
+        args: command line args
+        device: torch device
+        constrained_vocab: optional list of allowed tokens (default: 0-9)
+        special: special tokens dict (needed for enc-dec mode)
+    
+    Returns:
+        tuple: (grid np.array, per_cell_z2s dict with z2 values per candidate per cell)
+    """
+    from torch.amp import autocast
+    
+    h, w = forced_dims
+    total_cells = h * w
+    
+    # Default vocab: 0-9 for grid cells
+    candidates = constrained_vocab if constrained_vocab is not None else list(range(10))
+    
+    use_enc_dec = getattr(args, 'use_encoder_decoder', False)
+    
+    # Encoder-Decoder mode: encode prefix once
+    encoder_out = None
+    if use_enc_dec and special is not None:
+        enc_t = torch.tensor(prefix_tokens, dtype=torch.long, device=device).unsqueeze(0)
+        with torch.no_grad():
+            with autocast(device_type='cuda', dtype=torch.bfloat16, enabled=getattr(args, 'bf16', False)):
+                encoder_out = model.encode(enc_t)
+        # Decoder context starts with OUTPUT token + dimensions
+        context = [special["OUTPUT"], h, w]
+    else:
+        # Standard mode: prefix + dimensions
+        context = list(prefix_tokens) + [h, w]
+    
+    cells = []
+    per_cell_z2s = {}  # {cell_idx: {token: z2}}
+    
+    for cell_idx in range(total_cells):
+        cell_z2s = {}
+        best_token = None
+        best_z2 = float('inf')
+        
+        for candidate in candidates:
+            # Build sequence with this candidate
+            test_seq = context + cells + [candidate]
+            x = torch.tensor(test_seq, dtype=torch.long, device=device).unsqueeze(0)
+            
+            # Forward pass to get z2
+            with torch.no_grad():
+                with autocast(device_type='cuda', dtype=torch.bfloat16, enabled=getattr(args, 'bf16', False)):
+                    if use_enc_dec and encoder_out is not None:
+                        logits, aux = model(
+                            x,
+                            encoder_out=encoder_out,
+                            return_aux=True,
+                            return_full_states=True,
+                            force_r_value=getattr(args, 'force_r', None)
+                        )
+                    else:
+                        logits, aux = model(
+                            x,
+                            return_aux=True,
+                            return_full_states=True,
+                            force_r_value=getattr(args, 'force_r', None)
+                        )
+            
+            # Extract z2 for the last position (the candidate token)
+            z2_full = aux.get("layer0_attn_z2")
+            if z2_full is not None:
+                z2_val = z2_full[0, -1, 0].item()  # [B, T, 1] -> scalar
+            else:
+                z2_val = float('inf')
+            
+            cell_z2s[candidate] = z2_val
+            
+            if z2_val < best_z2:
+                best_z2 = z2_val
+                best_token = candidate
+        
+        # Select best token
+        cells.append(best_token)
+        per_cell_z2s[cell_idx] = cell_z2s
+    
+    grid = np.array(cells, dtype=np.int64).reshape(h, w)
+    return grid, per_cell_z2s
+
+
 def _stream_generate_grid_structural(
     model,
     prefix_cache,
@@ -874,7 +1036,7 @@ def _token_accuracy(pred, gt):
     return correct, total, acc
 
 
-def _compute_pass_metrics(model, model_type, seq, args, device):
+def _compute_pass_metrics(model, model_type, seq, args, device, gt_flat=None):
     seq = np.array(seq, dtype=np.int64)
     mask = np.zeros(len(seq), dtype=np.float32)
     if len(seq) < 3:
@@ -962,6 +1124,48 @@ def _compute_pass_metrics(model, model_type, seq, args, device):
             "r_out": _masked_mean(r_val, out_mask),
             "r_in": _masked_mean(r_val, in_mask),
         })
+
+        # === PER-TOKEN CORRELATION ANALYSIS ===
+        if gt_flat is not None and output_idx is not None:
+            # seq indexes: 0 ... output_idx (OUTPUT token) ... 
+            # First predicted token is at output_idx + 1
+            start_idx = output_idx + 1
+            
+            # Length of predicted sequence part
+            pred_len = len(seq) - start_idx
+            
+            # Compare with ground truth (truncate to min length)
+            length = min(len(gt_flat), pred_len)
+            
+            if length > 0:
+                # Extract predicted tokens and compute correctness
+                pred_segment = seq[start_idx : start_idx + length]
+                gt_segment = gt_flat[:length]
+                # Cast to int for storage
+                correctness = (pred_segment == gt_segment).astype(int).tolist()
+                
+                # Extract aligned metrics directly from the aux tensors we just processed
+                # z2, c_val, k_val are already sliced to match seq[1:] (prediction positions)
+                # We want metrics for `seq[start_idx]`.
+                # That corresponds to aux index `start_idx - 1`.
+                
+                aux_start = start_idx - 1
+                
+                def get_segment(tensor, name):
+                    if tensor is None: return None
+                    # tensor is [1, T-1, 1] aligned to seq[1:]
+                    # We want indices [aux_start : aux_start + length]
+                    vals = tensor.squeeze().cpu().numpy()
+                    if aux_start < len(vals):
+                       return vals[aux_start : aux_start + length].tolist()
+                    return None
+
+                token_metrics = {}
+                token_metrics["z2"] = list(zip(get_segment(z2, "z2") or [], correctness))
+                token_metrics["K"] = list(zip(get_segment(k_val, "K") or [], correctness))
+                token_metrics["c"] = list(zip(get_segment(c_val, "c") or [], correctness))
+                
+                metrics["token_metrics"] = token_metrics
     else:
         metrics.update({
             "z2_out": float("nan"),
@@ -1014,6 +1218,201 @@ def build_model(args, device):
     return model
 
 
+def _print_token_correlation_analysis(all_summaries):
+    print("\n" + "="*80)
+    print("PER-TOKEN CORRELATION ANALYSIS (Correct vs Incorrect)")
+    print("="*80)
+    
+    # Collect all (metric_val, correct_flag) pairs
+    data = {"z2": [], "K": [], "c": []}
+    
+    total_tokens = 0
+    correct_tokens = 0
+    
+    for summary in all_summaries:
+        for p_info in summary.get("pass_infos", []):
+            metrics = p_info.get("metrics", {})
+            token_stats = metrics.get("token_metrics", {})
+            
+            for key in data:
+                if key in token_stats:
+                    data[key].extend(token_stats[key])
+                    
+    # Analyze
+    for key, pairs in data.items():
+        if not pairs: continue
+        
+        vals = np.array([p[0] for p in pairs])
+        corrects = np.array([p[1] for p in pairs])
+        
+        total = len(vals)
+        total_correct = corrects.sum()
+        total_incorrect = total - total_correct
+        
+        if total_correct == 0 or total_incorrect == 0:
+            print(f"[{key}] Not enough data for comparison (Corr={total_correct}, Wrong={total_incorrect})")
+            continue
+            
+        mean_c = vals[corrects == 1].mean()
+        mean_w = vals[corrects == 0].mean()
+        
+        # Point-biserial correlation
+        std = vals.std()
+        if std < 1e-9:
+            corr = 0.0
+        else:
+            p = total_correct / total
+            q = total_incorrect / total
+            corr = (mean_c - mean_w) / std * np.sqrt(p*q)
+
+        print(f"[{key}] Total: {total} (C:{total_correct}, W:{total_incorrect})")
+        print(f"      Mean Correct: {mean_c:.4f}")
+        print(f"      Mean Wrong:   {mean_w:.4f}")
+        print(f"      Diff (W-C):   {mean_w - mean_c:.4f}")
+        print(f"      Correlation:  {corr:.4f} (Negative = metric predicts correctness)")
+        print("-" * 40)
+
+    print("\n" + "="*80)
+    print("INTRA-SEQUENCE ANALYSIS (Normalized per prediction)")
+    print("="*80)
+    
+    # Analyze z2 differences relative to sequence mean or direct comparison
+    # Ideally: For each sequence that has BOTH correct and incorrect tokens,
+    # compute mean(z2_wrong) - mean(z2_correct).
+    
+    seq_diffs = {"z2": [], "K": [], "c": []}
+    
+    for summary in all_summaries:
+        for p_info in summary.get("pass_infos", []):
+            metrics = p_info.get("metrics", {})
+            token_stats = metrics.get("token_metrics", {})
+            
+            for key in seq_diffs:
+                if key in token_stats:
+                    pairs = token_stats[key]
+                    if not pairs: continue
+                    
+                    vals = np.array([p[0] for p in pairs])
+                    corrects = np.array([p[1] for p in pairs])
+                    
+                    # Need both correct and incorrect tokens to compare
+                    if corrects.sum() > 0 and corrects.sum() < len(corrects):
+                        mean_c = vals[corrects == 1].mean()
+                        mean_w = vals[corrects == 0].mean()
+                        diff = mean_w - mean_c
+                        # Also relative ratio? mean_w / (mean_c + epsilon)
+                        ratio = mean_w / (mean_c + 1e-6)
+                        seq_diffs[key].append((diff, ratio))
+
+    for key, diffs in seq_diffs.items():
+        if not diffs:
+            print(f"[{key}] No sequences with mixed (correct/incorrect) results for comparison.")
+            continue
+            
+        diff_vals = np.array([d[0] for d in diffs])
+        ratio_vals = np.array([d[1] for d in diffs])
+        
+        pos_diff_pct = (diff_vals > 0).mean() * 100
+        
+        print(f"[{key}] Analyzed {len(diffs)} mixed sequences:")
+        print(f"      Mean Diff (Wrong - Correct): {diff_vals.mean():.4f}")
+        print(f"      Median Diff:                 {np.median(diff_vals):.4f}")
+        print(f"      % Seq where Wrong > Correct: {pos_diff_pct:.1f}%")
+        print(f"[{key}] Analyzed {len(diffs)} mixed sequences:")
+        print(f"      Mean Diff (Wrong - Correct): {diff_vals.mean():.4f}")
+        print(f"      Median Diff:                 {np.median(diff_vals):.4f}")
+        print(f"      % Seq where Wrong > Correct: {pos_diff_pct:.1f}%")
+        print(f"      Mean Ratio (Wrong / Correct):{ratio_vals.mean():.4f}")
+        print("-" * 40)
+
+
+def _print_pass_stability_analysis(all_summaries):
+    print("\n" + "="*80)
+    print("PASS-TO-PASS STABILITY ANALYSIS (Regression vs Correction)")
+    print("="*80)
+    
+    transitions = {
+        "stable_correct": 0, # 1 -> 1
+        "stable_wrong": 0,   # 0 -> 0
+        "correction": 0,     # 0 -> 1 (Fix)
+        "regression": 0,     # 1 -> 0 (Break)
+    }
+    
+    total_comparisons = 0
+    
+    for summary in all_summaries:
+        pass_infos = summary.get("pass_infos", [])
+        # We assume passes are sequential attempts on the same task.
+        # Compare Pass i -> Pass i+1
+        
+        for i in range(len(pass_infos) - 1):
+            p1 = pass_infos[i]
+            p2 = pass_infos[i+1]
+            
+            # Need correctness arrays
+            # We extracting them from "metrics" -> "token_metrics" -> "z2" (which has (val, correct))
+            # Or reconstruct?
+            
+            def get_correctness(info):
+                metrics = info.get("metrics", {})
+                token_metrics = metrics.get("token_metrics", {})
+                # Use z2 list if available, else K, etc.
+                if "z2" in token_metrics:
+                    return [x[1] for x in token_metrics["z2"]]
+                # Try K
+                if "K" in token_metrics:
+                    return [x[1] for x in token_metrics["K"]]
+                return []
+
+            c1 = get_correctness(p1)
+            c2 = get_correctness(p2)
+            
+            # Compare overlap
+            length = min(len(c1), len(c2))
+            if length == 0: continue
+            
+            for k in range(length):
+                v1 = c1[k]
+                v2 = c2[k]
+                
+                if v1 == 1 and v2 == 1:
+                    transitions["stable_correct"] += 1
+                elif v1 == 0 and v2 == 0:
+                    transitions["stable_wrong"] += 1
+                elif v1 == 0 and v2 == 1:
+                    transitions["correction"] += 1
+                elif v1 == 1 and v2 == 0:
+                    transitions["regression"] += 1
+                    
+                total_comparisons += 1
+                
+    if total_comparisons == 0:
+        print("No consecutive passes with metric data found.")
+        return
+
+    print(f"Total Token Transitions Analyzed: {total_comparisons}")
+    
+    sc = transitions["stable_correct"]
+    sw = transitions["stable_wrong"]
+    corr = transitions["correction"]
+    regr = transitions["regression"]
+    
+    print(f"Stable Correct: {sc} ({sc/total_comparisons*100:.1f}%)")
+    print(f"Stable Wrong:   {sw} ({sw/total_comparisons*100:.1f}%)")
+    print(f"CORRECTION (0->1): {corr} ({corr/total_comparisons*100:.1f}%)")
+    print(f"REGRESSION (1->0): {regr} ({regr/total_comparisons*100:.1f}%)")
+    
+    # Net Improvement
+    net = corr - regr
+    print(f"Net Improvement:   {net} ({net/total_comparisons*100:.1f}%)")
+    
+    if regr > 0:
+        ratio = corr / regr
+        print(f"Correction/Regression Ratio: {ratio:.2f}x (Higher is better)")
+    else:
+        print(f"Correction/Regression Ratio: Infinite (No Regressions)")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model_type", type=str, default="precision", choices=["standard", "precision"])
@@ -1056,6 +1455,10 @@ def main():
     parser.add_argument("--use_encoder_decoder", action="store_true", help="Use encoder-decoder architecture for bidirectional input processing.")
     parser.add_argument("--n_encoder_layers", type=int, default=2, help="Number of bidirectional encoder layers.")
     
+    # === Z2 BRUTE FORCE SEARCH ===
+    parser.add_argument("--z2_brute_force", action="store_true", help="Use z2-guided brute force: test all tokens at each position, select lowest z2.")
+    parser.add_argument("--benchmark_mode", action="store_true", help="Run consistent benchmark (1 task of each type, fixed seed)")
+    
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -1067,10 +1470,15 @@ def main():
     model = build_model(args, device)
     special = _arc2_special_tokens(args.vocab_size)
 
-    gen = _arc2_task_generator(args.vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS, return_name=True)
+    if args.benchmark_mode:
+        gen = _arc2_benchmark_generator(args.vocab_size)
+        args.arc_tasks = 100 # Allow loop to run until generator exhausts
+    else:
+        gen = _arc2_task_generator(args.vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS, return_name=True)
+
     train_data = None
     train_starts = None
-    if args.use_train_data:
+    if args.use_train_data and not args.benchmark_mode:
         train_path = os.path.join(args.data_dir, "train.bin")
         if not os.path.exists(train_path):
             raise FileNotFoundError(f"train.bin not found at {train_path}")
@@ -1083,6 +1491,7 @@ def main():
     if args.block_size < ARC2_MAX_TASK_TOKENS:
         raise ValueError(f"ARC2 requires block_size >= {ARC2_MAX_TASK_TOKENS} (got {args.block_size}).")
     rows = []
+    all_summaries = []
     total = 0
     solved = 0
     pass_totals = None
@@ -1091,31 +1500,50 @@ def main():
         # Default to clearing screen on Windows for reliable overwrite
         args.view_task_clear = True
 
-    for task_idx in range(args.arc_tasks):
-        current_task_type = "unknown"
-        if train_data is not None:
-            # Sample task-aligned window starting at TASK_START
-            for _ in range(50):
-                start = int(np.random.choice(train_starts))
-                end = start + ARC2_MAX_TASK_TOKENS
-                if end >= len(train_data):
-                    continue
-                task_tokens = train_data[start:end]
-                if special_tokens["TASK_END"] in task_tokens:
+    
+    # Store per-task metrics for aggregation
+    all_metrics = []
+    
+    # Open CSV for writing
+    with open(args.output_csv, "w", newline="") as csvfile:
+        fieldnames = [
+            "task_id", "type", "pass_idx", "exact_match", "token_acc", "dim_acc",
+            "nll", "ppl", "entropy", "z2", "c", "K", "R", "selection_score"
+        ]
+        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+        writer.writeheader()
+
+        for task_idx in range(args.arc_tasks):
+            current_task_type = "unknown"
+            if args.benchmark_mode:
+                try:
+                    task_tokens, current_task_type = next(gen)
+                except StopIteration:
+                    print("Benchmark complete (all task types covered).")
                     break
+            elif train_data is not None:
+                # Sample task-aligned window starting at TASK_START
+                for _ in range(50):
+                    start = int(np.random.choice(train_starts))
+                    end = start + ARC2_MAX_TASK_TOKENS
+                    if end >= len(train_data):
+                        continue
+                    task_tokens = train_data[start:end]
+                    if special_tokens["TASK_END"] in task_tokens:
+                        break
+                else:
+                    task_tokens = train_data[start:end]
+                current_task_type = "train_sample"
             else:
-                task_tokens = train_data[start:end]
-            current_task_type = "train_sample"
-        else:
-            task_tokens, current_task_type = next(gen)
+                task_tokens, current_task_type = next(gen)
         
-        tasks = _arc2_parse_tasks(task_tokens, args.vocab_size, args.arc_max_grid * args.arc_max_grid, max_tasks=1)
-        if not tasks:
-            continue
-        task = tasks[0]
-        task["type"] = current_task_type
-        
-        # Geometric Alignment
+            tasks = _arc2_parse_tasks(task_tokens, args.vocab_size, args.arc_max_grid * args.arc_max_grid, max_tasks=1)
+            if not tasks:
+                continue
+            task = tasks[0]
+            task["type"] = current_task_type
+            
+            # Geometric Alignment
         align_transform = "none"
         if args.geometric_align:
             aligner = GeometricAligner()
@@ -1157,6 +1585,10 @@ def main():
                 )
             return
 
+        # Reset fast weights at the start of each task (crucial for stability)
+        if hasattr(model, 'reset_fast_weights'):
+            model.reset_fast_weights()
+
         for pair_idx, (test_inp, gt) in enumerate(task["test"]):
             total += 1
             prefix = _arc2_serialize_task_prefix(special, task["train"], test_inp)
@@ -1182,38 +1614,67 @@ def main():
                 pass_count = 1
 
             if pass_count == 1:
-                for attempt in range(args.attempts):
-                    if attempt == 0:
-                        temperature = 0.0
-                        top_k = 0
-                    else:
-                        temperature = args.temperature
-                        top_k = args.top_k
-
-                    generator = torch.Generator(device=device)
-                    generator.manual_seed(args.arc_seed + task_idx * 1000 + pair_idx * 10 + attempt)
-
-                    pred = _arc2_generate_grid(
+                # === Z2 BRUTE FORCE MODE ===
+                if getattr(args, 'z2_brute_force', False) and args.model_type == "precision":
+                    # Use ground truth dimensions for fair comparison
+                    gt_h, gt_w = gt.shape
+                    pred, per_cell_z2s = _generate_grid_z2_bruteforce(
                         model,
-                        args.model_type,
                         prefix,
+                        (gt_h, gt_w),
                         args,
                         device,
-                        generator,
-                        temperature,
-                        top_k,
+                        constrained_vocab=constrained_vocab,
+                        special=special,
                     )
-                    used_attempts = attempt + 1
+                    used_attempts = 1
                     if pred is not None and pred.shape == gt.shape and np.array_equal(pred, gt):
                         matched = True
                         matched_initial = True
-                        break
+                    
+                    # Print z2 brute force statistics
+                    if pred is not None:
+                        print(f"\\n  Z2 Brute Force Task {task_idx+1}:")
+                        print(f"    Predicted: {pred.flatten().tolist()}")
+                        print(f"    Ground Truth: {gt.flatten().tolist()}")
+                        print(f"    Exact Match: {matched}")
+                        correct_cells = np.sum(pred == gt)
+                        total_cells = pred.size
+                        print(f"    Cell Accuracy: {correct_cells}/{total_cells} ({100*correct_cells/total_cells:.1f}%)")
+                else:
+                    # Standard generation loop
+                    for attempt in range(args.attempts):
+                        if attempt == 0:
+                            temperature = 0.0
+                            top_k = 0
+                        else:
+                            temperature = args.temperature
+                            top_k = args.top_k
+
+                        generator = torch.Generator(device=device)
+                        generator.manual_seed(args.arc_seed + task_idx * 1000 + pair_idx * 10 + attempt)
+
+                        pred = _arc2_generate_grid(
+                            model,
+                            args.model_type,
+                            prefix,
+                            args,
+                            device,
+                            generator,
+                            temperature,
+                            top_k,
+                        )
+                        used_attempts = attempt + 1
+                        if pred is not None and pred.shape == gt.shape and np.array_equal(pred, gt):
+                            matched = True
+                            matched_initial = True
+                            break
 
                 correct_tokens, total_tokens, token_acc = _token_accuracy(pred, gt)
                 pass_metrics = {"valid": 0}
                 if pred is not None:
                     pred_seq = np.concatenate([prefix, np.array(_arc2_serialize_grid(pred), dtype=np.int64)])
-                    pass_metrics = _compute_pass_metrics(model, args.model_type, pred_seq, args, device)
+                    pass_metrics = _compute_pass_metrics(model, args.model_type, pred_seq, args, device, gt_flat=gt.flatten())
                 pass_infos.append({
                     "pred": pred,
                     "exact": int(matched),
@@ -1250,10 +1711,20 @@ def main():
                     pass_count = 1
                 else:
                     prefix_cache, prefix_state, prefix_gate, prefix_logits = _stream_prefix(model, prefix, args, device)
+                    
+                    # Snapshot fast weights learned from prefix
+                    fast_weight_snapshot = None
+                    if hasattr(model, 'save_fast_weights'):
+                        fast_weight_snapshot = model.save_fast_weights()
+                        
                     prev_state = prefix_state
                     prev_gate = prefix_gate
 
                     for p in range(pass_count):
+                        # Restore fast weights for this pass (Independent Attempt)
+                        if fast_weight_snapshot is not None and hasattr(model, 'load_fast_weights'):
+                            model.load_fast_weights(fast_weight_snapshot)
+                            
                         if p == 0:
                             gate_in = dict(prefix_gate)
                             state_in = prefix_state
@@ -1269,6 +1740,18 @@ def main():
                             prefix_cache, prefix_state, prefix_gate, prefix_logits = _stream_prefix(
                                 model, prefix, args, device, state_in=prev_state, gate_state=gate_in
                             )
+                            if hasattr(model, 'reset_fast_weights'):
+                                model.reset_fast_weights()
+                                
+                            gate_in = {
+                                "bar": prev_gate["bar"],
+                                "prev_logp": None,
+                                "t": 0,
+                            }
+                            prefix_cache, prefix_state, prefix_gate, prefix_logits = _stream_prefix(
+                                model, prefix, args, device, state_in=prev_state, gate_state=gate_in
+                            )
+                            
                             gate_in = dict(prefix_gate)
                             state_in = prefix_state
                             cache_in = _clone_cache(prefix_cache)
@@ -1341,7 +1824,7 @@ def main():
                         pass_metrics = {"valid": 0}
                         if pred is not None:
                             pred_seq = np.concatenate([prefix, np.array(_arc2_serialize_grid(pred), dtype=np.int64)])
-                            pass_metrics = _compute_pass_metrics(model, args.model_type, pred_seq, args, device)
+                            pass_metrics = _compute_pass_metrics(model, args.model_type, pred_seq, args, device, gt_flat=gt.flatten())
                         pass_infos.append({
                             "pred": pred,
                             "exact": exact,
@@ -1376,8 +1859,30 @@ def main():
 
                         if exact and not matched:
                             matched = True
-                            matched_initial = (p == 0)
                             matched_double_pass = (p > 0)
+                            # If exact match, we stop and keep this prediction
+                            break 
+                        
+                    # After all passes (or break), if not matched, select best via heuristics if enabled
+                    if not matched and len(pass_infos) > 0:
+                        # Filter valid predictions
+                        valid_passes = [info for info in pass_infos if info["pred"] is not None]
+                        if len(valid_passes) > 0:
+                            # Selection Strategy: Minimize k_out (Error Signal)
+                            # User interpretation: k_out strongly correlates (+0.54) with Error. 
+                            # So consistent behavior is Minimizing k_out.
+                            best_pass = min(valid_passes, key=lambda x: x["metrics"].get("k_out", float('inf')))
+                            
+                            # Log selection
+                            sel_k = best_pass["metrics"].get("k_out", -1)
+                            print(f"    [Selection] No exact match. Selected based on min(k_out)={sel_k:.3f}")
+                            
+                            # Use this prediction for final reporting
+                            pred = best_pass["pred"]
+                            # Update statistics based on selected prediction?
+                            # The script calculates aggregate stats later based on 'pred' variable state?
+                            # Currently 'pred' holds the LAST pass result if loop finished without break.
+                            # We update it to hold the SELECTED result.
 
             if args.double_pass and pass_count == 1 and args.model_type == "precision":
                 prefix_cache, prefix_state, prefix_gate, prefix_logits = _stream_prefix(model, prefix, args, device)
@@ -1480,11 +1985,13 @@ def main():
                 
                 metrics = info.get("metrics", {})
                 for key, val in metrics.items():
+                    if isinstance(val, (dict, list)):
+                        continue
                     if val is None:
                         row[f"pass{p_idx}_{key}"] = -1.0
                     elif isinstance(val, float) and np.isnan(val):
                         row[f"pass{p_idx}_{key}"] = -1.0
-                else:
+                    else:
                         row[f"pass{p_idx}_{key}"] = float(val)
                 
                 # Calculate delta_z2 (trajectory)
@@ -1632,12 +2139,15 @@ def main():
 
 
             rows.append(row)
+            all_summaries.append({
+                "task_idx": task_idx,
+                "pass_infos": pass_infos
+            })
 
         print(f"[ARC2-Analysis] Task {task_idx + 1}/{args.arc_tasks} | Overall {solved}/{total}", flush=True)
 
     # Save CSV
     if rows:
-        import csv
         with open(args.output_csv, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=rows[0].keys())
             writer.writeheader()
@@ -1789,6 +2299,12 @@ def main():
         "per_pass_correlations": per_pass_correlations,
         "type_summary": type_summary,
     }
+    # Run Token Correlation Analysis
+    _print_token_correlation_analysis(all_summaries)
+    
+    # Run Pass Stability Analysis
+    _print_pass_stability_analysis(all_summaries)
+    
     print(json.dumps(summary, indent=2))
 
 

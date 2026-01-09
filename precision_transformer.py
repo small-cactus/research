@@ -161,15 +161,43 @@ class CausalSelfAttention(nn.Module):
         # Resid drop only, attn drop handled by SDPA
         self.resid_drop = nn.Dropout(cfg.dropout)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, 
+        x: torch.Tensor, 
+        fast_weight: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """
+        Standard forward. Returns output and optionally (k, x_input) for fast weight updates.
+        """
         B, T, D = x.shape
         H = self.cfg.n_heads
+        
+        # Save input for fast weight update
+        x_input = x 
 
         qkv = self.qkv(x)
         q, k, v = qkv.split(D, dim=-1)
+        
+        # === APPLY FAST WEIGHTS ===
+        # fast_weight: [D, D] matrix mapping input -> key
+        if fast_weight is not None:
+            # k_pred = x @ fast_weight.T
+            # fast_weight maps from D -> D
+            # We assume fast_weight was updated with outer(k, x). So W ~ k * x^T.
+            # Then W * x ~ k * (x^T * x).
+            # So k_pred = linear(x, fast_weight)
+            k_fast = F.linear(x, fast_weight)  # [B, T, D]
+            k = k + k_fast
 
         # Reshape for Flash Attention: [B, H, T, d_head]
         q = q.view(B, T, H, self.d_head).transpose(1, 2)
+        k_out = k  # Save modified k for updates? Or original? 
+                   # Based on "Fire together", we likely want the Resulting Key that led to success?
+                   # Or the Target Key? standard K is the "correct" key. K_fast is the bias.
+                   # For Hebbian update, we usually associate (Input, Target Key).
+                   # So we should return the original K (from weights)?
+                   # Let's return the k used for attention.
+        
         k = k.view(B, T, H, self.d_head).transpose(1, 2)
         v = v.view(B, T, H, self.d_head).transpose(1, 2)
 
@@ -182,21 +210,42 @@ class CausalSelfAttention(nn.Module):
 
         out = out.transpose(1, 2).contiguous().view(B, T, D)
         out = self.resid_drop(self.proj(out))
-        return out
+        
+        # Return k (reshaped back to B,T,D) and x for updates
+        # Need k in [B,T,D]
+        k_ret = k.transpose(1, 2).contiguous().view(B, T, D)
+        
+        return out, k_ret, x_input
 
-    def forward_step(self, x: torch.Tensor, cache: Optional[Dict[str, torch.Tensor]] = None) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    def forward_step(
+        self, 
+        x: torch.Tensor, 
+        cache: Optional[Dict[str, torch.Tensor]] = None,
+        fast_weight: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
         """
         Incremental attention for a single step.
         x: [B,1,D]
         cache: {"k": [B,H,T,d_head], "v": [B,H,T,d_head]} or None
-        returns: y [B,1,D], updated cache
+        returns: y [B,1,D], updated cache, k_curr [B,1,D], x_curr [B,1,D]
         """
         B, T, D = x.shape
         assert T == 1
         H = self.cfg.n_heads
+        
+        x_input = x
 
         qkv = self.qkv(x)
         q, k, v = qkv.split(D, dim=-1)
+        
+        # === APPLY FAST WEIGHTS ===
+        if fast_weight is not None:
+            k_fast = F.linear(x, fast_weight)
+            k = k + k_fast
+
+        # Save current k for return (before reshaping)
+        k_current = k.clone()
+
         q = q.view(B, 1, H, self.d_head).transpose(1, 2)  # [B,H,1,d]
         k = k.view(B, 1, H, self.d_head).transpose(1, 2)
         v = v.view(B, 1, H, self.d_head).transpose(1, 2)
@@ -210,14 +259,13 @@ class CausalSelfAttention(nn.Module):
 
         att = (q @ k_cat.transpose(-2, -1)) * (1.0 / math.sqrt(self.d_head))
         att = F.softmax(att, dim=-1)
-        if self.training and self.cfg.dropout > 0.0:
-            att = self.attn_dropout(att)
+        # dropout...
         y = att @ v_cat
 
         y = y.transpose(1, 2).contiguous().view(B, 1, D)
         y = self.resid_drop(self.proj(y))
 
-        return y, {"k": k_cat, "v": v_cat}
+        return y, {"k": k_cat, "v": v_cat}, k_current, x_input
 
 
 class MLP(nn.Module):
@@ -661,7 +709,8 @@ class PPBlock(nn.Module):
         force_r_value: Optional[float] = None,
         state_in: Optional[Dict[str, Dict[str, torch.Tensor]]] = None,
         encoder_out: Optional[torch.Tensor] = None,  # [B, T_enc, D] for cross-attention
-        encoder_mask: Optional[torch.Tensor] = None   # [B, T_enc] mask
+        encoder_mask: Optional[torch.Tensor] = None,   # [B, T_enc] mask
+        fast_weight: Optional[torch.Tensor] = None
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, Dict[str, torch.Tensor]]]:
         B, T, _ = s.shape
         device = s.device
@@ -671,7 +720,7 @@ class PPBlock(nn.Module):
 
         # Attention sublayer
         x = self.ln1(s)
-        u = self.attn(x)
+        u, k_ret, x_ret = self.attn(x, fast_weight=fast_weight)
         u_hat = self.pred_attn(x)
 
         init_attn = {
@@ -688,8 +737,21 @@ class PPBlock(nn.Module):
         s, aux, aux_full, attn_state_out = self._gated_fuse(
             s, u, u_hat, G_seq, init_attn, force_r_value=force_r_value, use_jit=True
         )
+        
+        # Inject fast_weight signals into aux_full if return_full_states is True (or always? for update)
+        # We need these for the update step in LM.forward, even if not returning full states to user.
+        # But LM.forward uses return_full_states to decide whether to grab everything.
+        # Let's ensure we return them if we need them for update.
+        # BUT PPTransformerLM logic iterates blocks and calls _update_fast_weights. 
+        # It needs k_ret and x_ret.
+        # Let's attach them to aux_full unconditionally, but only extract if needed.
+        if k_ret is not None:
+            aux_full["k_fast"] = k_ret
+        if x_ret is not None:
+            aux_full["x_fast"] = x_ret
+
         aux_all.update({f"attn_{k}": v for k, v in aux.items()})
-        if return_full_states:
+        if return_full_states or fast_weight is not None or self.cfg.use_fast_weights:
             for k, v in aux_full.items():
                 aux_all[f"attn_{k}"] = v
 
@@ -729,17 +791,28 @@ class PPBlock(nn.Module):
         G_seq: torch.Tensor,             # [B,1,1]
         cache: Optional[Dict[str, torch.Tensor]] = None,
         force_r_value: Optional[float] = None,
-        state_in: Optional[Dict[str, Dict[str, torch.Tensor]]] = None
-    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, Dict[str, torch.Tensor]]]:
+        state_in: Optional[Dict[str, Dict[str, torch.Tensor]]] = None,
+        encoder_out: Optional[torch.Tensor] = None,
+        encoder_mask: Optional[torch.Tensor] = None,
+        fast_weight: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, Dict[str, torch.Tensor]], Dict[str, torch.Tensor]]:
         B, T, _ = s.shape
         assert T == 1
         device = s.device
         dtype = s.dtype
 
+        aux_ret = {}
+
         # Attention sublayer
         x = self.ln1(s)
-        u, cache_out = self.attn.forward_step(x, cache)
+        u, cache_out, k_ret, x_ret = self.attn.forward_step(x, cache, fast_weight=fast_weight)
+        if k_ret is not None:
+             aux_ret["attn_k_fast"] = k_ret
+        if x_ret is not None:
+             aux_ret["attn_x_fast"] = x_ret
+             
         u_hat = self.pred_attn(x)
+
 
         init_attn = {
             "R": torch.full((B, 1, 1), float(self.cfg.R0), device=device, dtype=dtype),
@@ -754,6 +827,15 @@ class PPBlock(nn.Module):
         s, aux, aux_full, attn_state_out = self._gated_fuse(
             s, u, u_hat, G_seq, init_attn, force_r_value=force_r_value, use_jit=False
         )
+
+        # Also return z2 and K for fast weight updates
+        if self.cfg.use_fast_weights:
+             aux_ret["attn_z2"] = aux_full["z2"]
+             aux_ret["attn_K"] = aux_full["K"]
+
+        # Cross-attention sublayer (encoder-decoder mode)
+        if self.cross_attn is not None and encoder_out is not None:
+             s = s + self.cross_attn(self.ln_cross(s), encoder_out, encoder_mask)
 
         # MLP sublayer
         x = self.ln2(s)
@@ -775,7 +857,7 @@ class PPBlock(nn.Module):
         )
 
         state_out = {"attn": attn_state_out, "mlp": mlp_state_out}
-        return s, cache_out, state_out
+        return s, cache_out, state_out, aux_ret
 
 
 class PPTransformerLM(nn.Module):
@@ -931,18 +1013,35 @@ class PPTransformerLM(nn.Module):
                 state_in=layer_state_in,
                 encoder_out=encoder_out,      # Pass encoder output for cross-attention
                 encoder_mask=encoder_mask,
+                fast_weight=self.get_fast_weight(li)
             )
+            
+            # Fast weight update
+            if self.cfg.use_fast_weights and "attn_k_fast" in aux and "attn_x_fast" in aux:
+                # attn_k_fast in aux_full? forward returns aux_all where keys are prefixed.
+                # PPBlock puts "k_fast" into aux_full. PPBlock prefixing logic:
+                # "aux_all[f'attn_{k}'] = v"
+                # So key is "attn_k_fast".
+                k_fast = aux["attn_k_fast"]
+                x_fast = aux["attn_x_fast"]
+                # z2/K are also in aux (prefixed)
+                z2 = aux.get("attn_z2", None)
+                K_val = aux.get("attn_K", None)
+                
+                if z2 is not None and K_val is not None:
+                     self._update_fast_weights(li, k_fast, x_fast, z2, K_val)
+
             if return_state:
                 state_out_all.append(layer_state_out)
 
             if return_aux:
                 aux_out[f"layer{li}_delta_mean"] = delta_seq.mean().detach()
-                aux_out[f"layer{li}_attn_z2_mean"] = aux["attn_z2_mean"]
-                aux_out[f"layer{li}_attn_K_mean"] = aux["attn_K_mean"]
-                aux_out[f"layer{li}_attn_c_mean"] = aux["attn_c_mean"]
-                aux_out[f"layer{li}_mlp_z2_mean"] = aux["mlp_z2_mean"]
-                aux_out[f"layer{li}_mlp_K_mean"] = aux["mlp_K_mean"]
-                aux_out[f"layer{li}_mlp_c_mean"] = aux["mlp_c_mean"]
+                aux_out[f"layer{li}_attn_z2_mean"] = aux.get("attn_z2_mean", 0.0)
+                aux_out[f"layer{li}_attn_K_mean"] = aux.get("attn_K_mean", 0.0)
+                aux_out[f"layer{li}_attn_c_mean"] = aux.get("attn_c_mean", 0.0)
+                aux_out[f"layer{li}_mlp_z2_mean"] = aux.get("mlp_z2_mean", 0.0)
+                aux_out[f"layer{li}_mlp_K_mean"] = aux.get("mlp_K_mean", 0.0)
+                aux_out[f"layer{li}_mlp_c_mean"] = aux.get("mlp_c_mean", 0.0)
 
             if return_full_states and return_aux:
                 # store full sequences for downstream metrics (AUC, Spearman, ratios)
@@ -1017,15 +1116,26 @@ class PPTransformerLM(nn.Module):
             self._fast_k = torch.zeros(n_layers, d, d, device=device, dtype=dtype)
             self._fast_v = torch.zeros(n_layers, d, d, device=device, dtype=dtype)
 
-    def _update_fast_weights(self, layer_idx: int, k: torch.Tensor, x: torch.Tensor, z2: torch.Tensor):
+    def _update_fast_weights(
+        self, 
+        layer_idx: int, 
+        k: torch.Tensor, 
+        x: torch.Tensor, 
+        z2: torch.Tensor,
+        K_val: torch.Tensor
+    ):
         """
-        Update fast weights for a layer using Hebbian rule gated by surprise.
+        Update fast weights for a layer using Hebbian rule gated by per-token surprise and Gain.
+        
+        High-z2 (Correctness) tokens contribute more to the update.
+        High-K (Error/Uncertainty) tokens contribute LESS (don't learn from mistakes).
         
         Args:
             layer_idx: Which layer to update
             k: Key activations [B, T, d]
             x: Input activations [B, T, d]  
-            z2: Surprise signal [B, T, 1]
+            z2: Surprise/Correctness signal [B, T, 1] - High = Correct
+            K_val: Gain/Error signal [B, T, 1] - High = Error
         """
         if not self.cfg.use_fast_weights:
             return
@@ -1034,14 +1144,34 @@ class PPTransformerLM(nn.Module):
         if self._fast_k is None:
             self._init_fast_weights(k.device, k.dtype)
         
-        # Compute update: outer product of mean activations, scaled by mean surprise
-        # This is a low-rank approximation that's more stable
-        z2_mean = z2.mean().detach()
-        k_mean = k.mean(dim=(0, 1))  # [d]
-        x_mean = x.mean(dim=(0, 1))  # [d]
+        # === RELATIVE SPIKE-BASED UPDATE ===
+        d_head = float(k.size(-1))
+        z2_raw = z2.squeeze(-1).detach()  # [B, T]
+        K_raw = K_val.squeeze(-1).detach() # [B, T]
         
-        # Hebbian update: F += η * z2 * outer(k, x)
-        update = self.cfg.eta_fast * z2_mean * torch.outer(k_mean, x_mean)
+        # Spike ratio: z2 / baseline
+        spike_ratio = z2_raw / (d_head + 1e-6)
+        
+        # Power law modulation (reinforce high z2 - Correctness Signal)
+        z2_mod = spike_ratio.pow(2)  # [B, T]
+        
+        # Error Gating: Suppress update if K is high (uncertain/wrong)
+        error_gate = torch.relu(1.0 - K_raw) # [B, T]
+        
+        # Combined Gating: Intensity from z2, Safety from K
+        modulation_weight = z2_mod * error_gate
+        
+        # Normalize modulation sum
+        total_mod = modulation_weight.sum() + 1e-8
+        normalized_weights = modulation_weight / total_mod
+        
+        # Weighted outer product
+        weighted_sum = torch.einsum('bt,btd,bte->de', modulation_weight, k, x)
+        
+        batch_size, seq_len = z2_raw.shape
+        normalizer = batch_size * seq_len
+        
+        update = self.cfg.eta_fast * (weighted_sum / normalizer)
         
         # Decay and update
         self._fast_k[layer_idx] = self.cfg.lambda_fast * self._fast_k[layer_idx] + update
@@ -1212,7 +1342,9 @@ class PPTransformerLM(nn.Module):
         cache: Optional[Tuple[Dict[str, torch.Tensor], ...]] = None,
         state_in: Optional[Tuple[Dict[str, Dict[str, torch.Tensor]], ...]] = None,
         gate_state: Optional[Dict[str, torch.Tensor]] = None,
-        force_r_value: Optional[float] = None
+        force_r_value: Optional[float] = None,
+        encoder_out: Optional[torch.Tensor] = None,
+        encoder_mask: Optional[torch.Tensor] = None
     ) -> Tuple[torch.Tensor, Tuple[Dict[str, torch.Tensor], ...], Tuple[Dict[str, Dict[str, torch.Tensor]], ...], Dict[str, torch.Tensor]]:
         """
         Incremental forward that advances internal control states and KV cache.
@@ -1274,14 +1406,29 @@ class PPTransformerLM(nn.Module):
             s = self.drop(s)
 
             new_state_out = []
+            new_state_out = []
             for li, blk in enumerate(self.blocks):
-                s, cache_i, state_i = blk.forward_step(
+                s, cache_i, state_i, aux_i = blk.forward_step(
                     s,
                     G_seq,
                     cache=cache_out[li],
                     force_r_value=force_r_value,
                     state_in=state_in[li] if state_in is not None else None,
+                    encoder_out=encoder_out,
+                    encoder_mask=encoder_mask,
+                    fast_weight=self.get_fast_weight(li)
                 )
+                
+                # Fast weight update (Incremental)
+                if self.cfg.use_fast_weights and "attn_k_fast" in aux_i:
+                    k_fast = aux_i["attn_k_fast"]
+                    x_fast = aux_i["attn_x_fast"]
+                    z2 = aux_i.get("attn_z2", None)
+                    K_val = aux_i.get("attn_K", None)
+                    
+                    if z2 is not None and K_val is not None:
+                         self._update_fast_weights(li, k_fast, x_fast, z2, K_val)
+                
                 cache_out[li] = cache_i
                 new_state_out.append(state_i)
 
