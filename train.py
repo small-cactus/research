@@ -1,0 +1,876 @@
+
+import os
+import warnings
+warnings.filterwarnings("ignore")
+import time
+import math
+import argparse
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+from sklearn.metrics import roc_auc_score
+from torch.cuda.amp import autocast
+
+# Import models
+from standard_transformer import StandardTransformer, StandardConfig
+from precision_transformer import PPTransformerLM, PPConfig
+from generate_data import ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
+
+def _arc2_special_tokens(vocab_size):
+    names = ["TASK_START", "TASK_END", "TRAIN", "TEST", "PAIR", "INPUT", "OUTPUT"]
+    if vocab_size - len(names) < 10:
+        raise ValueError("vocab_size too small for arc2 encoding (need >= 17)")
+    base = vocab_size - 1
+    return {name: base - i for i, name in enumerate(names)}
+
+def _arc2_loss_mask(seq, special, max_grid):
+    mask = np.zeros(len(seq), dtype=np.float32)
+    in_task = False
+    in_test = False
+    i = 0
+    n = len(seq)
+
+    while i < n:
+        tok = int(seq[i])
+        if tok == special["TASK_START"]:
+            in_task = True
+            in_test = False
+            i += 1
+            continue
+        if not in_task:
+            i += 1
+            continue
+        if tok == special["TRAIN"]:
+            in_test = False
+            i += 1
+            continue
+        if tok == special["TEST"]:
+            in_test = True
+            i += 1
+            continue
+        if tok == special["TASK_END"]:
+            in_task = False
+            in_test = False
+            i += 1
+            continue
+        if tok == special["INPUT"]:
+            i += 1
+            if i + 1 >= n:
+                break
+            h = int(seq[i])
+            w = int(seq[i + 1])
+            if h <= 0 or w <= 0 or h > max_grid or w > max_grid:
+                i += 1
+                continue
+            i += 2 + h * w
+            continue
+        if tok == special["OUTPUT"]:
+            i += 1
+            if i + 1 >= n:
+                break
+            h = int(seq[i])
+            w = int(seq[i + 1])
+            if h <= 0 or w <= 0 or h > max_grid or w > max_grid:
+                i += 1
+                continue
+            end = min(i + 2 + h * w, n)
+            if in_test:
+                mask[i:end] = 1.0
+            i = i + 2 + h * w
+            continue
+        i += 1
+
+    return mask
+
+def _masked_corr(a, b):
+    if len(a) < 3:
+        return float("nan")
+    return float(np.corrcoef(a, b)[0, 1])
+
+def _arc2_parse_grid(tokens, idx, max_cells):
+    if idx + 2 > len(tokens):
+        return None, idx
+    h = int(tokens[idx])
+    w = int(tokens[idx + 1])
+    idx += 2
+    if h <= 0 or w <= 0 or h * w > max_cells or idx + h * w > len(tokens):
+        return None, idx
+    cells = tokens[idx:idx + h * w]
+    idx += h * w
+    grid = np.array(cells, dtype=np.int64).reshape(h, w)
+    return grid, idx
+
+def _arc2_parse_tasks(tokens, vocab_size, max_cells):
+    special = _arc2_special_tokens(vocab_size)
+    tasks = []
+    i = 0
+    n = len(tokens)
+
+    while i < n:
+        if int(tokens[i]) != special["TASK_START"]:
+            i += 1
+            continue
+
+        start = i
+        i += 1
+        if i >= n or int(tokens[i]) != special["TRAIN"]:
+            i = start + 1
+            continue
+        i += 1
+
+        ok = True
+        train_pairs = []
+        while i < n and int(tokens[i]) == special["PAIR"]:
+            i += 1
+            if i >= n or int(tokens[i]) != special["INPUT"]:
+                ok = False
+                break
+            i += 1
+            inp_grid, i = _arc2_parse_grid(tokens, i, max_cells)
+            if inp_grid is None:
+                ok = False
+                break
+            if i >= n or int(tokens[i]) != special["OUTPUT"]:
+                ok = False
+                break
+            i += 1
+            out_grid, i = _arc2_parse_grid(tokens, i, max_cells)
+            if out_grid is None:
+                ok = False
+                break
+            train_pairs.append((inp_grid, out_grid))
+
+        if not ok or i >= n or int(tokens[i]) != special["TEST"]:
+            i = start + 1
+            continue
+        i += 1
+
+        test_pairs = []
+        while i < n and int(tokens[i]) == special["PAIR"]:
+            i += 1
+            if i >= n or int(tokens[i]) != special["INPUT"]:
+                ok = False
+                break
+            i += 1
+            test_inp, i = _arc2_parse_grid(tokens, i, max_cells)
+            if test_inp is None:
+                ok = False
+                break
+            if i >= n or int(tokens[i]) != special["OUTPUT"]:
+                ok = False
+                break
+            i += 1
+            test_out, i = _arc2_parse_grid(tokens, i, max_cells)
+            if test_out is None:
+                ok = False
+                break
+            test_pairs.append((test_inp, test_out))
+
+        if not ok or i >= n or int(tokens[i]) != special["TASK_END"]:
+            i = start + 1
+            continue
+
+        tasks.append({"train": train_pairs, "test": test_pairs})
+        i = i + 1
+
+    return tasks
+
+def _arc2_serialize_grid(grid):
+    h, w = grid.shape
+    return [int(h), int(w)] + grid.flatten().astype(int).tolist()
+
+def _arc2_serialize_task_prefix(special, train_pairs, test_input):
+    seq = [special["TASK_START"], special["TRAIN"]]
+    for inp, out in train_pairs:
+        seq.extend([special["PAIR"], special["INPUT"]])
+        seq.extend(_arc2_serialize_grid(inp))
+        seq.extend([special["OUTPUT"]])
+        seq.extend(_arc2_serialize_grid(out))
+    seq.extend([special["TEST"], special["PAIR"], special["INPUT"]])
+    seq.extend(_arc2_serialize_grid(test_input))
+    seq.append(special["OUTPUT"])
+    return np.array(seq, dtype=np.int64)
+
+def _sample_next_token_masked(logits, allowed_ids, temperature, top_k, generator):
+    vocab = logits.size(-1)
+    mask = torch.full((vocab,), float("-inf"), device=logits.device, dtype=logits.dtype)
+    mask[allowed_ids] = 0.0
+    masked_logits = logits + mask
+    if torch.isneginf(masked_logits).all():
+        probs = torch.zeros_like(mask)
+        probs[allowed_ids] = 1.0 / max(len(allowed_ids), 1)
+        return int(torch.multinomial(probs, num_samples=1, generator=generator).item())
+    if temperature <= 0:
+        return int(torch.argmax(masked_logits, dim=-1).item())
+    masked_logits = masked_logits / temperature
+    if top_k and top_k > 0:
+        top_k = min(top_k, masked_logits.size(-1))
+        v, _ = torch.topk(masked_logits, top_k)
+        kth = v[..., -1, None]
+        masked_logits = torch.where(masked_logits < kth, torch.full_like(masked_logits, float("-inf")), masked_logits)
+    probs = F.softmax(masked_logits, dim=-1)
+    return int(torch.multinomial(probs, num_samples=1, generator=generator).item())
+
+def _arc2_generate_grid(model, model_type, prefix_tokens, args, device, generator, temperature, top_k, state_in=None):
+    context = torch.tensor(prefix_tokens, dtype=torch.long, device=device).unsqueeze(0)
+    with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+        if model_type == "precision":
+            logits, _ = model(context, return_aux=False, return_full_states=False, force_r_value=args.force_r)
+        else:
+            logits, _ = model(context)
+    h = _sample_next_token_masked(logits[:, -1, :], list(range(1, args.arc_max_grid + 1)), temperature, top_k, generator)
+    context = torch.cat([context, torch.tensor([[h]], device=device)], dim=1)
+
+    with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+        if model_type == "precision":
+            logits, _ = model(context, return_aux=False, return_full_states=False, force_r_value=args.force_r)
+        else:
+            logits, _ = model(context)
+    w = _sample_next_token_masked(logits[:, -1, :], list(range(1, args.arc_max_grid + 1)), temperature, top_k, generator)
+    context = torch.cat([context, torch.tensor([[w]], device=device)], dim=1)
+
+    cells = []
+    total = h * w
+    for _ in range(total):
+        with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+            if model_type == "precision":
+                logits, _ = model(context, return_aux=False, return_full_states=False, force_r_value=args.force_r)
+            else:
+                logits, _ = model(context)
+        tok = _sample_next_token_masked(logits[:, -1, :], list(range(0, 10)), temperature, top_k, generator)
+        cells.append(tok)
+        context = torch.cat([context, torch.tensor([[tok]], device=device)], dim=1)
+
+    return np.array(cells, dtype=np.int64).reshape(h, w)
+
+def _clone_cache(cache):
+    out = []
+    for layer in cache:
+        cloned = {}
+        for k, v in layer.items():
+            if isinstance(v, torch.Tensor):
+                cloned[k] = v.clone()
+            else:
+                cloned[k] = v
+        out.append(cloned)
+    return tuple(out)
+
+def _stream_prefix(model, prefix, args, device, state_in=None, gate_state=None):
+    if len(prefix) > args.block_size:
+        prefix = prefix[-args.block_size:]
+    x = torch.tensor(prefix, dtype=torch.long, device=device).unsqueeze(0)
+    with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+        logits, cache, state_out, gate_state = model.forward_incremental(
+            x,
+            cache=None,
+            state_in=state_in,
+            gate_state=gate_state,
+            force_r_value=args.force_r,
+        )
+    last_logits = logits[:, -1, :]
+    return cache, state_out, gate_state, last_logits
+
+def _stream_generate_grid(model, prefix_cache, state_in, gate_state, args, device, generator, temperature, top_k, initial_logits=None):
+    if initial_logits is None:
+        return None, prefix_cache, state_in, gate_state
+    last_logits = initial_logits
+    h = _sample_next_token_masked(last_logits, list(range(1, args.arc_max_grid + 1)), temperature, top_k, generator)
+    with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+        logits, prefix_cache, state_in, gate_state = model.forward_incremental(
+            torch.tensor([[h]], device=device),
+            cache=prefix_cache,
+            state_in=state_in,
+            gate_state=gate_state,
+            force_r_value=args.force_r,
+        )
+    last_logits = logits[:, -1, :]
+    w = _sample_next_token_masked(last_logits, list(range(1, args.arc_max_grid + 1)), temperature, top_k, generator)
+    with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+        logits, prefix_cache, state_in, gate_state = model.forward_incremental(
+            torch.tensor([[w]], device=device),
+            cache=prefix_cache,
+            state_in=state_in,
+            gate_state=gate_state,
+            force_r_value=args.force_r,
+        )
+
+    cells = []
+    total = h * w
+    for _ in range(total):
+        last_logits = logits[:, -1, :]
+        tok = _sample_next_token_masked(last_logits, list(range(0, 10)), temperature, top_k, generator)
+        with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+            logits, prefix_cache, state_in, gate_state = model.forward_incremental(
+                torch.tensor([[tok]], device=device),
+                cache=prefix_cache,
+                state_in=state_in,
+                gate_state=gate_state,
+                force_r_value=args.force_r,
+            )
+        cells.append(tok)
+
+    return np.array(cells, dtype=np.int64).reshape(h, w), prefix_cache, state_in, gate_state
+
+def _arc2_eval_from_data(model, model_type, data, args, device, max_tasks):
+    special = _arc2_special_tokens(args.vocab_size)
+    starts = _arc2_task_start_indices(data, special)
+    if len(starts) == 0:
+        return 0.0
+    total = 0
+    solved = 0
+    for _ in range(max_tasks):
+        for _ in range(50):
+            s = int(np.random.choice(starts))
+            if s + ARC2_MAX_TASK_TOKENS >= len(data):
+                continue
+            task_tokens = np.array(data[s:s + ARC2_MAX_TASK_TOKENS], copy=False)
+            if special["TASK_END"] not in task_tokens:
+                continue
+            tasks = _arc2_parse_tasks(task_tokens, args.vocab_size, args.arc_max_grid * args.arc_max_grid)
+            if tasks:
+                break
+        else:
+            continue
+        task = tasks[0]
+        for test_inp, gt in task["test"]:
+            total += 1
+            prefix = _arc2_serialize_task_prefix(special, task["train"], test_inp)
+            if model_type == "precision" and args.arc2_eval_passes > 1:
+                prefix_cache, prefix_state, prefix_gate, prefix_logits = _stream_prefix(model, prefix, args, device)
+                prev_state = prefix_state
+                prev_gate = prefix_gate
+                exact = 0
+                for p in range(args.arc2_eval_passes):
+                    if p == 0:
+                        gate_in = dict(prefix_gate)
+                        state_in = prefix_state
+                        cache_in = _clone_cache(prefix_cache)
+                        logits_in = prefix_logits
+                    else:
+                        gate_in = {"bar": prev_gate["bar"], "prev_logp": None, "t": 0}
+                        prefix_cache, prefix_state, prefix_gate, prefix_logits = _stream_prefix(
+                            model, prefix, args, device, state_in=prev_state, gate_state=gate_in
+                        )
+                        gate_in = dict(prefix_gate)
+                        state_in = prefix_state
+                        cache_in = _clone_cache(prefix_cache)
+                        logits_in = prefix_logits
+
+                    for attempt in range(args.arc2_eval_attempts):
+                        if attempt == 0:
+                            temperature = 0.0
+                            top_k = 0
+                        else:
+                            temperature = args.arc2_eval_temperature
+                            top_k = args.arc2_eval_top_k
+                        generator = torch.Generator(device=device)
+                        generator.manual_seed(args.arc2_eval_seed + p * 10 + attempt)
+                        pred, _, state_out, gate_out = _stream_generate_grid(
+                            model,
+                            cache_in,
+                            state_in,
+                            gate_in,
+                            args,
+                            device,
+                            generator,
+                            temperature,
+                            top_k,
+                            initial_logits=logits_in,
+                        )
+                        exact = int(pred is not None and pred.shape == gt.shape and np.array_equal(pred, gt))
+                        if exact:
+                            break
+                    prev_state = state_out
+                    prev_gate = gate_out
+                    if exact:
+                        break
+            else:
+                exact = 0
+                for attempt in range(args.arc2_eval_attempts):
+                    if attempt == 0:
+                        temperature = 0.0
+                        top_k = 0
+                    else:
+                        temperature = args.arc2_eval_temperature
+                        top_k = args.arc2_eval_top_k
+                    generator = torch.Generator(device=device)
+                    generator.manual_seed(args.arc2_eval_seed + attempt)
+                    pred = _arc2_generate_grid(model, model_type, prefix, args, device, generator, temperature, top_k)
+                    exact = int(pred is not None and pred.shape == gt.shape and np.array_equal(pred, gt))
+                    if exact:
+                        break
+
+            if exact:
+                solved += 1
+    return float(solved / max(total, 1))
+
+def _arc2_calib_metrics_from_data(model, data, args, device, max_tasks):
+    special = _arc2_special_tokens(args.vocab_size)
+    starts = _arc2_task_start_indices(data, special)
+    if len(starts) == 0:
+        return {"auc": float("nan"), "corr": float("nan"), "z2_correct": float("nan"), "z2_wrong": float("nan")}
+
+    errs = []
+    z2s = []
+    correct_z2 = []
+    wrong_z2 = []
+
+    for _ in range(max_tasks):
+        for _ in range(50):
+            s = int(np.random.choice(starts))
+            if s + ARC2_MAX_TASK_TOKENS >= len(data):
+                continue
+            task_tokens = np.array(data[s:s + ARC2_MAX_TASK_TOKENS], copy=False)
+            if special["TASK_END"] not in task_tokens:
+                continue
+            tasks = _arc2_parse_tasks(task_tokens, args.vocab_size, args.arc_max_grid * args.arc_max_grid)
+            if tasks:
+                break
+        else:
+            continue
+        task = tasks[0]
+        for test_inp, gt in task["test"]:
+            prefix = _arc2_serialize_task_prefix(special, task["train"], test_inp)
+            full_seq = np.concatenate([prefix, np.array(_arc2_serialize_grid(gt), dtype=np.int64)])
+            if len(full_seq) > args.block_size:
+                full_seq = full_seq[-args.block_size:]
+            x = torch.tensor(full_seq, dtype=torch.long, device=device).unsqueeze(0)
+            with torch.no_grad():
+                with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+                    logits, aux = model(x, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+
+            z2 = aux.get("layer0_attn_z2")
+            if z2 is None:
+                continue
+            z2 = z2[:, 1:, :].squeeze(-1)  # align with prediction positions
+            preds = torch.argmax(logits[:, :-1, :], dim=-1)
+            targets = x[:, 1:]
+
+            # Build output mask
+            mask = _arc2_loss_mask(full_seq, special, args.arc_max_grid)
+            mask = torch.tensor(mask, device=device).view(1, -1)[:, 1:].bool()
+            if mask.sum().item() == 0:
+                continue
+
+            err = (preds != targets).float()[mask].detach().cpu().numpy().flatten()
+            z2_vals = z2[mask].detach().cpu().numpy().flatten()
+            errs.extend(err.tolist())
+            z2s.extend(z2_vals.tolist())
+            for e, z in zip(err, z2_vals):
+                if e > 0.5:
+                    wrong_z2.append(z)
+                else:
+                    correct_z2.append(z)
+
+    if len(errs) < 3:
+        return {"auc": float("nan"), "corr": float("nan"), "z2_correct": float("nan"), "z2_wrong": float("nan")}
+
+    try:
+        auc = float(roc_auc_score(errs, z2s))
+    except Exception:
+        auc = float("nan")
+    corr = _masked_corr(np.array(errs), np.array(z2s))
+    z2_correct = float(np.mean(correct_z2)) if correct_z2 else float("nan")
+    z2_wrong = float(np.mean(wrong_z2)) if wrong_z2 else float("nan")
+
+    return {"auc": auc, "corr": corr, "z2_correct": z2_correct, "z2_wrong": z2_wrong}
+
+def _arc2_proxy_metrics_from_data(model, data, args, device, max_tasks):
+    """
+    Proxy metrics that avoid hard correct/incorrect labels:
+    - output NLL (teacher-forced)
+    - correlation between z2 and output NLL
+    """
+    special = _arc2_special_tokens(args.vocab_size)
+    starts = _arc2_task_start_indices(data, special)
+    if len(starts) == 0:
+        return {"nll_out": float("nan"), "z2_nll_corr": float("nan"), "z2_mean": float("nan")}
+
+    nll_vals = []
+    z2_vals = []
+
+    for _ in range(max_tasks):
+        for _ in range(50):
+            s = int(np.random.choice(starts))
+            if s + ARC2_MAX_TASK_TOKENS >= len(data):
+                continue
+            task_tokens = np.array(data[s:s + ARC2_MAX_TASK_TOKENS], copy=False)
+            if special["TASK_END"] not in task_tokens:
+                continue
+            tasks = _arc2_parse_tasks(task_tokens, args.vocab_size, args.arc_max_grid * args.arc_max_grid)
+            if tasks:
+                break
+        else:
+            continue
+        task = tasks[0]
+        for test_inp, gt in task["test"]:
+            prefix = _arc2_serialize_task_prefix(special, task["train"], test_inp)
+            full_seq = np.concatenate([prefix, np.array(_arc2_serialize_grid(gt), dtype=np.int64)])
+            if len(full_seq) > args.block_size:
+                full_seq = full_seq[-args.block_size:]
+            x = torch.tensor(full_seq, dtype=torch.long, device=device).unsqueeze(0)
+            with torch.no_grad():
+                with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
+                    logits, aux = model(x, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+
+            z2 = aux.get("layer0_attn_z2")
+            if z2 is None:
+                continue
+            z2 = z2[:, 1:, :].squeeze(-1)
+
+            # Output mask
+            mask = _arc2_loss_mask(full_seq, special, args.arc_max_grid)
+            mask = torch.tensor(mask, device=device).view(1, -1)[:, 1:].bool()
+            if mask.sum().item() == 0:
+                continue
+
+            targets = x[:, 1:]
+            logits_t = logits[:, :-1, :]
+            loss_t = F.cross_entropy(logits_t.view(-1, logits_t.size(-1)), targets.view(-1), reduction='none').view(1, -1)
+            nll = loss_t[mask].detach().cpu().numpy().flatten()
+            z2_m = z2[mask].detach().cpu().numpy().flatten()
+            nll_vals.extend(nll.tolist())
+            z2_vals.extend(z2_m.tolist())
+
+    if len(nll_vals) < 3:
+        return {"nll_out": float("nan"), "z2_nll_corr": float("nan"), "z2_mean": float("nan")}
+
+    nll_out = float(np.mean(nll_vals))
+    z2_mean = float(np.mean(z2_vals))
+    corr = _masked_corr(np.array(nll_vals), np.array(z2_vals))
+    return {"nll_out": nll_out, "z2_nll_corr": corr, "z2_mean": z2_mean}
+
+_ARC2_START_CACHE = {}
+
+def _arc2_task_start_indices(data, special):
+    data_id = id(data)
+    if data_id in _ARC2_START_CACHE:
+        return _ARC2_START_CACHE[data_id]
+    # Find TASK_START positions once (costly but amortized)
+    starts = np.where(np.array(data, copy=False) == special["TASK_START"])[0]
+    _ARC2_START_CACHE[data_id] = starts
+    return starts
+
+def get_batch(data, batch_size, block_size, device):
+    ix = torch.randint(len(data) - block_size, (batch_size,))
+    x = torch.stack([torch.from_numpy((data[i:i+block_size]).astype(np.int64)) for i in ix])
+    y = torch.stack([torch.from_numpy((data[i+1:i+1+block_size]).astype(np.int64)) for i in ix])
+    if device == 'cuda':
+        # pin arrays x,y, which allows us to move them to GPU asynchronously (non_blocking=True)
+        x, y = x.pin_memory().to(device, non_blocking=True), y.pin_memory().to(device, non_blocking=True)
+    else:
+        x, y = x.to(device), y.to(device)
+    return x, y
+
+def get_batch_arc2(data, batch_size, block_size, device, special, max_grid, max_resample):
+    last_x = None
+    last_y = None
+    last_mask = None
+    starts = _arc2_task_start_indices(data, special)
+    if len(starts) == 0:
+        return None, None, None
+
+    for _ in range(max_resample):
+        # Sample task-aligned windows starting at TASK_START
+        batch_ix = np.random.choice(starts, size=batch_size)
+        xs = []
+        ys = []
+        for s in batch_ix:
+            if s + block_size + 1 >= len(data):
+                continue
+            seq = np.array(data[s:s + block_size + 1], copy=False)
+            # Ensure TASK_END appears inside window for a full task
+            if special["TASK_END"] not in seq:
+                continue
+            xs.append(torch.from_numpy(seq[:-1].astype(np.int64)))
+            ys.append(torch.from_numpy(seq[1:].astype(np.int64)))
+        if not xs:
+            continue
+        x = torch.stack(xs)
+        y = torch.stack(ys)
+        if device == 'cuda':
+            x, y = x.pin_memory().to(device, non_blocking=True), y.pin_memory().to(device, non_blocking=True)
+        else:
+            x, y = x.to(device), y.to(device)
+        seq = torch.cat([x, y[:, -1:].to(x.device)], dim=1).cpu().numpy()
+        masks = []
+        for b in range(seq.shape[0]):
+            mask_seq = _arc2_loss_mask(seq[b], special, max_grid)
+            masks.append(mask_seq[1:])  # align to y positions
+        mask = torch.tensor(np.stack(masks, axis=0), device=device, dtype=torch.float32)
+        last_x, last_y, last_mask = x, y, mask
+        if mask.sum().item() > 0:
+            return x, y, mask
+
+    return last_x, last_y, last_mask
+
+@torch.no_grad()
+def estimate_loss(model, eval_iters, train_data, val_data, batch_size, block_size, device):
+    out = {}
+    model.eval()
+    for split, data in [('train', train_data), ('val', val_data)]:
+        losses = torch.zeros(eval_iters)
+        for k in range(eval_iters):
+            X, Y = get_batch(data, batch_size, block_size, device)
+            with autocast(dtype=torch.bfloat16, enabled=(device == 'cuda')):
+                if isinstance(model, PPTransformerLM):
+                    logits, _ = model(X, return_aux=False)
+                else:
+                    logits, _ = model(X)
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), Y.view(-1))
+            losses[k] = loss.item()
+        out[split] = losses.mean()
+    model.train()
+    return out
+
+@torch.no_grad()
+def estimate_arc2_eval(model, eval_tasks, train_data, val_data, device, args):
+    out = {}
+    model.eval()
+    for split, data in [('train', train_data), ('val', val_data)]:
+        if args.arc2_eval_mode == "final":
+            acc = _arc2_eval_from_data(model, args.model_type, data, args, device, eval_tasks)
+            calib = _arc2_calib_metrics_from_data(model, data, args, device, eval_tasks)
+            out[split] = {"acc": acc, "calib": calib}
+        else:
+            proxy = _arc2_proxy_metrics_from_data(model, data, args, device, eval_tasks)
+            out[split] = {"proxy": proxy}
+    model.train()
+    return out
+
+def train(args):
+    torch.manual_seed(1337)
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    print(f"Using device: {device}")
+    use_bf16 = args.bf16 and device == 'cuda'
+
+    # Data loading
+    data_dir = args.data_dir
+    train_data = np.memmap(os.path.join(data_dir, 'train.bin'), dtype=np.uint16, mode='r')
+    val_data = np.memmap(os.path.join(data_dir, 'val.bin'), dtype=np.uint16, mode='r')
+    
+    # Config
+    vocab_size = args.vocab_size
+    block_size = args.block_size
+    
+    if args.model_type == 'standard':
+        config = StandardConfig(
+            vocab_size=vocab_size, max_seq_len=block_size,
+            n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model, dropout=0.0 # No dropout for synthetic usually better
+        )
+        model = StandardTransformer(config)
+    elif args.model_type == 'precision':
+        config = PPConfig(
+            vocab_size=vocab_size, max_seq_len=block_size,
+            n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model, dropout=0.0,
+            use_disentangled=getattr(args, 'use_disentangled', False),
+            use_fast_weights=getattr(args, 'use_fast_weights', False),
+        )
+        model = PPTransformerLM(config)
+    else:
+        raise ValueError("Unknown model type")
+    
+    model.to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    
+    use_arc2_mask = args.arc2_only_test_output or os.path.basename(os.path.normpath(args.data_dir)).lower() == "arc2"
+    arc2_special = _arc2_special_tokens(args.vocab_size) if use_arc2_mask else None
+    if use_arc2_mask and args.block_size < ARC2_MAX_TASK_TOKENS:
+        raise ValueError(f"ARC2 requires block_size >= {ARC2_MAX_TASK_TOKENS} (got {args.block_size}). Retrain with larger block_size.")
+
+    # Training loop
+    iter_num = 0
+    best_val_loss = 1e9
+    
+    os.makedirs(args.checkpoint_dir, exist_ok=True)
+    
+    t0 = time.time()
+    
+    while iter_num < args.max_iters:
+        # Evaluation
+        if iter_num % args.eval_interval == 0:
+            if use_arc2_mask:
+                if iter_num == 0 and args.arc2_skip_initial_eval:
+                    print("Skipping initial ARC2 eval to avoid long startup pause.")
+                    losses = {"train": {"acc": float("nan"), "calib": {}}, "val": {"acc": float("nan"), "calib": {}}}
+                else:
+                    losses = estimate_arc2_eval(
+                        model,
+                        args.arc2_eval_iters,
+                        train_data,
+                        val_data,
+                        device,
+                        args,
+                    )
+            else:
+                losses = estimate_loss(model, args.eval_iters, train_data, val_data, args.batch_size, block_size, device)
+            if use_arc2_mask:
+                tr = losses["train"]
+                va = losses["val"]
+                if args.arc2_eval_mode == "final":
+                    trc = tr.get("calib", {})
+                    vac = va.get("calib", {})
+                    print(
+                        f"step {iter_num}: train acc {tr['acc']:.4f}, val acc {va['acc']:.4f} | "
+                        f"train z2_auc {trc.get('auc', float('nan')):.3f} corr {trc.get('corr', float('nan')):.3f} "
+                        f"(z2_c {trc.get('z2_correct', float('nan')):.3f} z2_w {trc.get('z2_wrong', float('nan')):.3f}) | "
+                        f"val z2_auc {vac.get('auc', float('nan')):.3f} corr {vac.get('corr', float('nan')):.3f} "
+                        f"(z2_c {vac.get('z2_correct', float('nan')):.3f} z2_w {vac.get('z2_wrong', float('nan')):.3f})"
+                    )
+                else:
+                    trp = tr.get("proxy", {})
+                    vap = va.get("proxy", {})
+                    print(
+                        f"step {iter_num}: train nll {trp.get('nll_out', float('nan')):.4f}, "
+                        f"val nll {vap.get('nll_out', float('nan')):.4f} | "
+                        f"train z2_nll_corr {trp.get('z2_nll_corr', float('nan')):.3f} "
+                        f"(z2_mean {trp.get('z2_mean', float('nan')):.3f}) | "
+                        f"val z2_nll_corr {vap.get('z2_nll_corr', float('nan')):.3f} "
+                        f"(z2_mean {vap.get('z2_mean', float('nan')):.3f})"
+                    )
+            else:
+                print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+            
+            if use_arc2_mask:
+                if args.arc2_eval_mode == "final":
+                    val_score = losses['val']['acc']
+                    better = val_score > best_val_loss
+                else:
+                    val_score = losses['val']['proxy'].get('nll_out', float('inf'))
+                    better = val_score < best_val_loss
+                if better:
+                    best_val_loss = val_score
+                    print(f"Saving checkpoint to {args.checkpoint_dir}/{args.model_type}_best.pt")
+                    torch.save(model.state_dict(), os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt"))
+            else:
+                if losses['val'] < best_val_loss:
+                    best_val_loss = losses['val']
+                    print(f"Saving checkpoint to {args.checkpoint_dir}/{args.model_type}_best.pt")
+                    torch.save(model.state_dict(), os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt"))
+                
+        # Training step
+        if use_arc2_mask:
+            X, Y, mask = get_batch_arc2(
+                train_data,
+                args.batch_size,
+                block_size,
+                device,
+                arc2_special,
+                args.arc_max_grid,
+                args.arc2_resample,
+            )
+            if X is None:
+                iter_num += 1
+                continue
+            do_calib = args.surprise_calib and (iter_num % args.surprise_calib_interval == 0)
+            if isinstance(model, PPTransformerLM):
+                with autocast(dtype=torch.bfloat16, enabled=use_bf16):
+                    logits, aux = model(
+                        X,
+                        return_aux=do_calib,
+                        return_full_states=do_calib,
+                        force_r_value=args.force_r,
+                    )
+            else:
+                with autocast(dtype=torch.bfloat16, enabled=use_bf16):
+                    logits, aux = model(X)
+            B, T, V = logits.shape
+            loss_t = F.cross_entropy(logits.view(-1, V), Y.view(-1), reduction='none').view(B, T)
+            denom = mask.sum()
+            if denom.item() == 0:
+                iter_num += 1
+                continue
+            loss = (loss_t * mask).sum() / denom
+            if do_calib and isinstance(model, PPTransformerLM):
+                z2 = aux.get("layer0_attn_z2")
+                if z2 is not None:
+                    z2 = z2[:, 1:, :].squeeze(-1)
+                    preds = torch.argmax(logits[:, :-1, :], dim=-1)
+                    targets = Y[:, :-1]
+                    err = (preds != targets).float()
+                    m = mask[:, :-1].bool()
+                    if m.sum().item() > 0:
+                        if args.surprise_calib_max_tokens is not None:
+                            idx = m.nonzero(as_tuple=False)
+                            if idx.size(0) > args.surprise_calib_max_tokens:
+                                sel = torch.randperm(idx.size(0), device=idx.device)[:args.surprise_calib_max_tokens]
+                                idx = idx[sel]
+                            z2_m = z2[idx[:, 0], idx[:, 1]]
+                            err_m = err[idx[:, 0], idx[:, 1]]
+                        else:
+                            z2_m = z2[m]
+                            err_m = err[m]
+                        logits_err = args.surprise_calib_scale * (z2_m + args.surprise_calib_bias)
+                        calib_loss = F.binary_cross_entropy_with_logits(logits_err, err_m)
+                        loss = loss + args.surprise_calib_weight * calib_loss
+        else:
+            X, Y = get_batch(train_data, args.batch_size, block_size, device)
+            if isinstance(model, PPTransformerLM):
+                with autocast(dtype=torch.bfloat16, enabled=use_bf16):
+                    logits, _ = model(X, return_aux=False)
+                    loss = F.cross_entropy(logits.view(-1, logits.size(-1)), Y.view(-1))
+            else:
+                with autocast(dtype=torch.bfloat16, enabled=use_bf16):
+                    _, loss = model(X, Y)
+            
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+        
+        iter_num += 1
+        
+        # Simple logging
+        if iter_num % 100 == 0:
+            dt = time.time() - t0
+            t0 = time.time()
+            print(f"step {iter_num}, loss: {loss.item():.4f}, time: {dt:.2f}s")
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--model_type', type=str, required=True, choices=['standard', 'precision'])
+    parser.add_argument('--data_dir', type=str, default='data')
+    parser.add_argument('--dataset', type=str, choices=['normal', 'shifted', 'noise', 'recursive', 'associative', 'arc2'], help="Dataset shorthand (sets data_dir).")
+    parser.add_argument('--checkpoint_dir', type=str, default='checkpoints')
+    parser.add_argument('--batch_size', type=int, default=32) # Standard small batch
+    parser.add_argument('--block_size', type=int, default=128) # Small context for synthetic
+    parser.add_argument('--max_iters', type=int, default=2000)
+    parser.add_argument('--eval_interval', type=int, default=250)
+    parser.add_argument('--eval_iters', type=int, default=50)
+    parser.add_argument('--learning_rate', type=float, default=3e-3) # Standard transformer LR
+    parser.add_argument('--vocab_size', type=int, default=4096)
+    parser.add_argument('--n_layers', type=int, default=4)
+    parser.add_argument('--n_heads', type=int, default=4)
+    parser.add_argument('--d_model', type=int, default=64) # Small model for fast iteration
+    parser.add_argument('--arc2_only_test_output', action='store_true', help="Train only on ARC2 test output tokens.")
+    parser.add_argument('--arc2_resample', type=int, default=10, help="Max resample attempts to find ARC2 test output tokens.")
+    parser.add_argument('--arc_max_grid', type=int, default=ARC2_MAX_GRID, help="Max ARC grid size for parsing output spans.")
+    parser.add_argument('--arc2_eval_iters', type=int, default=2, help="ARC2 eval tasks per split (default 2).")
+    parser.add_argument('--arc2_eval_passes', type=int, default=5, help="ARC2 eval passes per task (precision only).")
+    parser.add_argument('--arc2_eval_attempts', type=int, default=2, help="ARC2 eval attempts per pass.")
+    parser.add_argument('--arc2_eval_temperature', type=float, default=1.0, help="ARC2 eval sampling temperature (attempts > 1).")
+    parser.add_argument('--arc2_eval_top_k', type=int, default=10, help="ARC2 eval top-k (attempts > 1).")
+    parser.add_argument('--arc2_eval_seed', type=int, default=0, help="ARC2 eval RNG seed.")
+    parser.add_argument('--arc2_skip_initial_eval', action='store_true', help="Skip eval at iter 0 for ARC2 to avoid startup pause.")
+    parser.add_argument('--force_r', type=float, default=None, help="Force expected-noise R during evaluation.")
+    parser.add_argument('--arc2_eval_mode', type=str, default="proxy", choices=["proxy", "final"], help="ARC2 eval mode: proxy uses NLL+z2 correlation, final uses accuracy+z2_auc.")
+    parser.add_argument('--surprise_calib', action='store_true', help="Enable surprise calibration loss for precision model.")
+    parser.add_argument('--surprise_calib_weight', type=float, default=0.1, help="Weight for surprise calibration loss.")
+    parser.add_argument('--surprise_calib_scale', type=float, default=1.0, help="Scale for z2 -> logit in calib loss.")
+    parser.add_argument('--surprise_calib_bias', type=float, default=0.0, help="Bias for z2 -> logit in calib loss.")
+    parser.add_argument('--surprise_calib_interval', type=int, default=10, help="Apply surprise calibration loss every N steps.")
+    parser.add_argument('--surprise_calib_max_tokens', type=int, default=2048, help="Max tokens for calibration loss (subsample if larger).")
+    parser.add_argument('--bf16', action='store_true', help="Use BF16 mixed precision on CUDA.")
+    
+    # === NEW: Relational Learning System ===
+    parser.add_argument('--use_disentangled', action='store_true', help="Use disentangled content/position embeddings.")
+    parser.add_argument('--use_fast_weights', action='store_true', help="Use Hebbian fast weights for in-context learning.")
+    
+    args = parser.parse_args()
+    if args.dataset:
+        if args.dataset == 'arc2':
+            args.data_dir = os.path.join('data', 'arc2')
+        else:
+            args.data_dir = 'data'
+    
+    train(args)
