@@ -1000,14 +1000,16 @@ def train(args):
             X, Y = get_batch(train_data, args.batch_size, block_size, device)
             if isinstance(model, PPTransformerLM):
                 with autocast(dtype=torch.bfloat16, enabled=use_bf16):
-                    logits, _ = model(X, return_aux=False)
+                    logits, aux = model(X, return_aux=True)
                     loss = F.cross_entropy(logits.view(-1, logits.size(-1)), Y.view(-1))
             else:
                 with autocast(dtype=torch.bfloat16, enabled=use_bf16):
                     _, loss = model(X, Y)
             
+            
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         
         iter_num += 1
@@ -1016,7 +1018,17 @@ def train(args):
         if iter_num % 100 == 0:
             dt = time.time() - t0
             t0 = time.time()
-            print(f"step {iter_num}, loss: {loss.item():.4f}, time: {dt:.2f}s")
+            
+            # Extract metrics if available
+            metrics_str = ""
+            if isinstance(model, PPTransformerLM) and 'aux' in locals():
+                z2 = aux.get("layer0_attn_z2_mean", torch.tensor(0.0)).item()
+                K = aux.get("layer0_attn_K_mean", torch.tensor(0.0)).item()
+                metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}, grad_norm: {norm:.4f}"
+            else:
+                metrics_str = f" | grad_norm: {norm:.4f}"
+                
+            print(f"step {iter_num}, loss: {loss.item():.4f}{metrics_str}, time: {dt:.2f}s")
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()

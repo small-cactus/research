@@ -516,9 +516,9 @@ def _compute_arc_position_mapping(model, task, device):
     return model.compute_position_mapping(train_inputs, train_outputs)
 
 
-def _arc2_benchmark_generator(vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS):
+def _arc2_benchmark_generator(vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS, count=1):
     """
-    Generates exactly one task of each available type with a fixed seed.
+    Generates exactly `count` tasks of each available type with a fixed seed.
     Useful for consistent benchmarking.
     """
     # Fix seed for consistency
@@ -536,28 +536,29 @@ def _arc2_benchmark_generator(vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS):
         _arc2_rule_compose,
     ]
     
-    print("[Benchmark] Generating 1 task of each type with fixed seed 42...")
+    total_tasks = len(rule_fns) * count
+    print(f"[Benchmark] Generating {count} task(s) of each type ({total_tasks} total) with fixed seed 42...")
     
     for rule_fn in rule_fns:
         rule_name = rule_fn.__name__.replace("_arc2_rule_", "")
         
-        # Retry until we get a valid task under max token length
-        while True:
-            make_input, apply_rule = rule_fn(object_colors, ARC2_MIN_GRID, ARC2_MAX_GRID)
-            n_train = random.choice(ARC2_TRAIN_PAIRS)
-            train_pairs = []
-            for _ in range(n_train):
-                inp = make_input()
-                out = apply_rule(inp)
-                train_pairs.append((inp, out))
-            test_inp = make_input()
-            test_out = apply_rule(test_inp)
-            task_tokens = _arc2_serialize_task(train_pairs, (test_inp, test_out), tokens)
-            
-            if len(task_tokens) <= max_task_tokens:
-                print(f"[Generator] Yielding {rule_name} (Tokens: {len(task_tokens)})")
-                yield task_tokens, rule_name
-                break
+        for task_num in range(count):
+            # Retry until we get a valid task under max token length
+            while True:
+                make_input, apply_rule = rule_fn(object_colors, ARC2_MIN_GRID, ARC2_MAX_GRID)
+                n_train = random.choice(ARC2_TRAIN_PAIRS)
+                train_pairs = []
+                for _ in range(n_train):
+                    inp = make_input()
+                    out = apply_rule(inp)
+                    train_pairs.append((inp, out))
+                test_inp = make_input()
+                test_out = apply_rule(test_inp)
+                task_tokens = _arc2_serialize_task(train_pairs, (test_inp, test_out), tokens)
+                
+                if len(task_tokens) <= max_task_tokens:
+                    yield task_tokens, rule_name
+                    break
 
 
 
@@ -1165,6 +1166,71 @@ def _compute_pass_metrics(model, model_type, seq, args, device, gt_flat=None):
                 token_metrics["K"] = list(zip(get_segment(k_val, "K") or [], correctness))
                 token_metrics["c"] = list(zip(get_segment(c_val, "c") or [], correctness))
                 
+                # === NEW CONTRASTIVE METRICS ===
+                z2_segment = get_segment(z2, "z2")
+                if z2_segment and len(z2_segment) > 1:
+                    z2_arr = np.array(z2_segment)
+                    
+                    # z2_rank: percentile rank within output sequence (0-1, lower = less surprised)
+                    # Using scipy-style rankdata approach
+                    sorted_indices = np.argsort(z2_arr)
+                    ranks = np.empty_like(sorted_indices)
+                    ranks[sorted_indices] = np.arange(len(z2_arr))
+                    z2_rank = ranks / max(len(z2_arr) - 1, 1)  # Normalize to [0, 1]
+                    
+                    # delta_surprise: deviation from causal EMA (computed causally)
+                    # EMA at position t only uses z2[0:t]
+                    lam = 0.2  # Match lam_M from config
+                    ema = np.zeros_like(z2_arr)
+                    running_ema = z2_arr[0]
+                    for t in range(len(z2_arr)):
+                        if t == 0:
+                            ema[t] = z2_arr[t]  # No prior history, delta = 0
+                        else:
+                            ema[t] = running_ema
+                        running_ema = (1 - lam) * running_ema + lam * z2_arr[t]
+                    delta_surprise = z2_arr - ema
+                    
+                    token_metrics["z2_rank"] = list(zip(z2_rank.tolist(), correctness))
+                    token_metrics["delta_surprise"] = list(zip(delta_surprise.tolist(), correctness))
+                    
+                    # Summary stats for CSV
+                    metrics["z2_rank_out"] = float(z2_rank.mean())
+                    metrics["delta_surprise_out"] = float(delta_surprise.mean())
+                    metrics["z2_rank_std"] = float(z2_rank.std())
+                
+                # Debug Sequence Export
+                if getattr(args, 'debug_task', None) is not None:
+                    debug_seq = []
+                    z2_vals = get_segment(z2, "z2") or []
+                    k_vals = get_segment(k_val, "K") or []
+                    
+                    target_z = getattr(model.cfg, 'gate_target_z', 1.0)
+                    width = getattr(model.cfg, 'gate_width', 2.0)
+                    gate_k = getattr(model.cfg, 'gate_k', 1.0)
+                    
+                    import math
+                    seq_len = min(len(z2_vals), len(k_vals), len(correctness))
+                    
+                    for i in range(seq_len):
+                         zv = z2_vals[i]
+                         kv = k_vals[i]
+                         is_cor = correctness[i]
+                         
+                         log_z = math.log(zv + 1e-6)
+                         gate_val = math.exp( -((log_z - target_z)**2)/width ) * (1.0 + gate_k * kv)
+                         
+                         debug_seq.append({
+                             "step": i,
+                             "z2": zv,
+                             "log_z2": log_z,
+                             "K": kv,
+                             "gate": gate_val,
+                             "correct": is_cor
+                         })
+                    
+                    metrics["debug_sequence"] = debug_seq
+                
                 metrics["token_metrics"] = token_metrics
     else:
         metrics.update({
@@ -1204,7 +1270,13 @@ def build_model(args, device):
             use_fast_weights=getattr(args, 'use_fast_weights', False),
             use_encoder_decoder=getattr(args, 'use_encoder_decoder', False),
             n_encoder_layers=getattr(args, 'n_encoder_layers', 2),
+            use_rope=getattr(args, 'use_rope', False),
         )
+        # Apply Overrides
+        if getattr(args, 'gate_k', None) is not None: cfg.gate_k = args.gate_k
+        if getattr(args, 'gate_width', None) is not None: cfg.gate_width = args.gate_width
+        if getattr(args, 'gate_target_z', None) is not None: cfg.gate_target_z = args.gate_target_z
+        
         model = PPTransformerLM(cfg)
 
     ckpt_path = os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt")
@@ -1218,18 +1290,34 @@ def build_model(args, device):
     return model
 
 
-def _print_token_correlation_analysis(all_summaries):
+def _print_token_correlation_analysis(all_summaries, task_type=None, title_suffix=""):
+    """Print token correlation analysis, optionally filtered by task type."""
+    title = "PER-TOKEN CORRELATION ANALYSIS (Correct vs Incorrect)"
+    if title_suffix:
+        title = f"{title} [{title_suffix}]"
+    
     print("\n" + "="*80)
-    print("PER-TOKEN CORRELATION ANALYSIS (Correct vs Incorrect)")
+    print(title)
     print("="*80)
     
+    # Filter summaries by task type if specified
+    if task_type:
+        filtered = [s for s in all_summaries if s.get("task_type") == task_type]
+    else:
+        filtered = all_summaries
+        
+    if not filtered:
+        print(f"No data for analysis.")
+        return
+    
     # Collect all (metric_val, correct_flag) pairs
-    data = {"z2": [], "K": [], "c": []}
+    # Include new contrastive metrics: z2_rank and delta_surprise
+    data = {"z2": [], "K": [], "c": [], "z2_rank": [], "delta_surprise": []}
     
     total_tokens = 0
     correct_tokens = 0
     
-    for summary in all_summaries:
+    for summary in filtered:
         for p_info in summary.get("pass_infos", []):
             metrics = p_info.get("metrics", {})
             token_stats = metrics.get("token_metrics", {})
@@ -1280,9 +1368,9 @@ def _print_token_correlation_analysis(all_summaries):
     # Ideally: For each sequence that has BOTH correct and incorrect tokens,
     # compute mean(z2_wrong) - mean(z2_correct).
     
-    seq_diffs = {"z2": [], "K": [], "c": []}
+    seq_diffs = {"z2": [], "K": [], "c": [], "z2_rank": [], "delta_surprise": []}
     
-    for summary in all_summaries:
+    for summary in filtered:
         for p_info in summary.get("pass_infos", []):
             metrics = p_info.get("metrics", {})
             token_stats = metrics.get("token_metrics", {})
@@ -1326,10 +1414,25 @@ def _print_token_correlation_analysis(all_summaries):
         print("-" * 40)
 
 
-def _print_pass_stability_analysis(all_summaries):
+def _print_pass_stability_analysis(all_summaries, task_type=None, title_suffix=""):
+    """Print pass stability analysis, optionally filtered by task type."""
+    title = "PASS-TO-PASS STABILITY ANALYSIS (Regression vs Correction)"
+    if title_suffix:
+        title = f"{title} [{title_suffix}]"
+    
     print("\n" + "="*80)
-    print("PASS-TO-PASS STABILITY ANALYSIS (Regression vs Correction)")
+    print(title)
     print("="*80)
+    
+    # Filter summaries by task type if specified
+    if task_type:
+        filtered = [s for s in all_summaries if s.get("task_type") == task_type]
+    else:
+        filtered = all_summaries
+        
+    if not filtered:
+        print(f"No data for analysis.")
+        return
     
     transitions = {
         "stable_correct": 0, # 1 -> 1
@@ -1340,7 +1443,7 @@ def _print_pass_stability_analysis(all_summaries):
     
     total_comparisons = 0
     
-    for summary in all_summaries:
+    for summary in filtered:
         pass_infos = summary.get("pass_infos", [])
         # We assume passes are sequential attempts on the same task.
         # Compare Pass i -> Pass i+1
@@ -1442,6 +1545,7 @@ def main():
     parser.add_argument("--data_dir", type=str, default="data/arc2")
 
     parser.add_argument("--view_task", action="store_true", help="Print ARC task grids and per-pass predictions.")
+    parser.add_argument("--debug_task", type=int, default=None, help="Index of task to debug (runs only this task)")
     parser.add_argument("--view_task_clear", action="store_true", help="Clear screen between pass renders (Windows-friendly).")
     parser.add_argument("--view_task_no_color", action="store_true", help="Disable ANSI coloring in view mode.")
     
@@ -1457,7 +1561,17 @@ def main():
     
     # === Z2 BRUTE FORCE SEARCH ===
     parser.add_argument("--z2_brute_force", action="store_true", help="Use z2-guided brute force: test all tokens at each position, select lowest z2.")
-    parser.add_argument("--benchmark_mode", action="store_true", help="Run consistent benchmark (1 task of each type, fixed seed)")
+    parser.add_argument("--benchmark_mode", action="store_true", help="Run consistent benchmark (N tasks of each type, fixed seed)")
+    parser.add_argument("--benchmark_count", type=int, default=1, help="Number of tasks to generate per type in benchmark mode")
+    
+    # === ROTARY POSITION EMBEDDINGS ===
+    parser.add_argument("--use_rope", action="store_true", help="Use Rotary Position Embeddings for relative position attention.")
+    
+    # === GATING PARAMS ===
+    parser.add_argument("--gate_k", type=float, default=None)
+    parser.add_argument("--gate_width", type=float, default=None)
+    parser.add_argument("--gate_target_z", type=float, default=None)
+    parser.add_argument("--state_decay", type=float, default=1.0, help="State decay factor between passes (0=full reset, 1=no decay)")
     
     args = parser.parse_args()
 
@@ -1471,8 +1585,9 @@ def main():
     special = _arc2_special_tokens(args.vocab_size)
 
     if args.benchmark_mode:
-        gen = _arc2_benchmark_generator(args.vocab_size)
-        args.arc_tasks = 100 # Allow loop to run until generator exhausts
+        num_types = 6  # recolor, flip, translate, crop, count_line, compose
+        gen = _arc2_benchmark_generator(args.vocab_size, count=args.benchmark_count)
+        args.arc_tasks = num_types * args.benchmark_count  # Exact count
     else:
         gen = _arc2_task_generator(args.vocab_size, max_task_tokens=ARC2_MAX_TASK_TOKENS, return_name=True)
 
@@ -1504,46 +1619,40 @@ def main():
     # Store per-task metrics for aggregation
     all_metrics = []
     
-    # Open CSV for writing
-    with open(args.output_csv, "w", newline="") as csvfile:
-        fieldnames = [
-            "task_id", "type", "pass_idx", "exact_match", "token_acc", "dim_acc",
-            "nll", "ppl", "entropy", "z2", "c", "K", "R", "selection_score"
-        ]
-        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-        writer.writeheader()
-
-        for task_idx in range(args.arc_tasks):
-            current_task_type = "unknown"
-            if args.benchmark_mode:
-                try:
-                    task_tokens, current_task_type = next(gen)
-                except StopIteration:
-                    print("Benchmark complete (all task types covered).")
-                    break
-            elif train_data is not None:
-                # Sample task-aligned window starting at TASK_START
-                for _ in range(50):
-                    start = int(np.random.choice(train_starts))
-                    end = start + ARC2_MAX_TASK_TOKENS
-                    if end >= len(train_data):
-                        continue
-                    task_tokens = train_data[start:end]
-                    if special_tokens["TASK_END"] in task_tokens:
-                        break
-                else:
-                    task_tokens = train_data[start:end]
-                current_task_type = "train_sample"
-            else:
+    for task_idx in range(args.arc_tasks):
+        current_task_type = "unknown"
+        if args.benchmark_mode:
+            try:
                 task_tokens, current_task_type = next(gen)
+            except StopIteration:
+                print("Benchmark complete (all task types covered).")
+                break
+        elif train_data is not None:
+            # Sample task-aligned window starting at TASK_START
+            for _ in range(50):
+                start = int(np.random.choice(train_starts))
+                end = start + ARC2_MAX_TASK_TOKENS
+                if end >= len(train_data):
+                    continue
+                task_tokens = train_data[start:end]
+                if special_tokens["TASK_END"] in task_tokens:
+                    break
+            else:
+                task_tokens = train_data[start:end]
+            current_task_type = "train_sample"
+        else:
+            task_tokens, current_task_type = next(gen)
+    
+        if args.debug_task is not None and task_idx != args.debug_task:
+            continue
+
+        tasks = _arc2_parse_tasks(task_tokens, args.vocab_size, args.arc_max_grid * args.arc_max_grid, max_tasks=1)
+        if not tasks:
+            continue
+        task = tasks[0]
+        task["type"] = current_task_type
         
-            tasks = _arc2_parse_tasks(task_tokens, args.vocab_size, args.arc_max_grid * args.arc_max_grid, max_tasks=1)
-            if not tasks:
-                continue
-            task = tasks[0]
-            task["type"] = current_task_type
-            
-            # Geometric Alignment
+        # Geometric Alignment
         align_transform = "none"
         if args.geometric_align:
             aligner = GeometricAligner()
@@ -1588,6 +1697,10 @@ def main():
         # Reset fast weights at the start of each task (crucial for stability)
         if hasattr(model, 'reset_fast_weights'):
             model.reset_fast_weights()
+        
+        # Set task type for task-specific gating
+        if hasattr(model, 'set_task_type'):
+            model.set_task_type(current_task_type)
 
         for pair_idx, (test_inp, gt) in enumerate(task["test"]):
             total += 1
@@ -1676,6 +1789,7 @@ def main():
                     pred_seq = np.concatenate([prefix, np.array(_arc2_serialize_grid(pred), dtype=np.int64)])
                     pass_metrics = _compute_pass_metrics(model, args.model_type, pred_seq, args, device, gt_flat=gt.flatten())
                 pass_infos.append({
+                    "pass": 0,
                     "pred": pred,
                     "exact": int(matched),
                     "correct_tokens": correct_tokens,
@@ -1736,18 +1850,11 @@ def main():
                                 "prev_logp": None,
                                 "t": 0,
                             }
-                            # Recompute the prefix with agitated state
-                            prefix_cache, prefix_state, prefix_gate, prefix_logits = _stream_prefix(
-                                model, prefix, args, device, state_in=prev_state, gate_state=gate_in
-                            )
+                            # Reset fast weights if needed
                             if hasattr(model, 'reset_fast_weights'):
                                 model.reset_fast_weights()
-                                
-                            gate_in = {
-                                "bar": prev_gate["bar"],
-                                "prev_logp": None,
-                                "t": 0,
-                            }
+                            
+                            # Recompute prefix with agitated state (single call, not double)
                             prefix_cache, prefix_state, prefix_gate, prefix_logits = _stream_prefix(
                                 model, prefix, args, device, state_in=prev_state, gate_state=gate_in
                             )
@@ -1819,6 +1926,18 @@ def main():
 
                         prev_state = state_out
                         prev_gate = gate_out
+                        
+                        # Apply state decay to prevent over-accumulation
+                        if hasattr(args, 'state_decay') and args.state_decay < 1.0:
+                            decay = args.state_decay
+                            # Decay state toward initial values (only if dict with tensor values)
+                            if isinstance(prev_state, dict) and isinstance(prefix_state, dict):
+                                for key in list(prev_state.keys()):
+                                    if key in prefix_state and isinstance(prev_state[key], torch.Tensor):
+                                        init_val = prefix_state[key].clone()
+                                        curr_val = prev_state[key].clone()
+                                        decayed = init_val + decay * (curr_val - init_val)
+                                        prev_state[key] = decayed
 
                         correct_tokens, total_tokens, token_acc = _token_accuracy(pred, gt)
                         pass_metrics = {"valid": 0}
@@ -1826,6 +1945,7 @@ def main():
                             pred_seq = np.concatenate([prefix, np.array(_arc2_serialize_grid(pred), dtype=np.int64)])
                             pass_metrics = _compute_pass_metrics(model, args.model_type, pred_seq, args, device, gt_flat=gt.flatten())
                         pass_infos.append({
+                            "pass": p,
                             "pred": pred,
                             "exact": exact,
                             "correct_tokens": correct_tokens,
@@ -2141,6 +2261,7 @@ def main():
             rows.append(row)
             all_summaries.append({
                 "task_idx": task_idx,
+                "task_type": current_task_type,
                 "pass_infos": pass_infos
             })
 
@@ -2279,6 +2400,19 @@ def main():
             "accuracy": float(stats["solved"] / max(stats["count"], 1)),
             "dim_accuracy": float(stats["dim_correct"] / max(stats["total_dim"], 1))
         }
+    
+    # Print per-type summary for benchmark mode
+    if args.benchmark_mode and type_summary:
+        print("\n" + "=" * 80)
+        print("PER-TASK-TYPE BENCHMARK RESULTS")
+        print("=" * 80)
+        for tt, stats in sorted(type_summary.items()):
+            print(f"[{tt.upper():12}] Count: {stats['count']:3d} | Solved: {int(stats['accuracy'] * stats['count']):3d} | Accuracy: {stats['accuracy']*100:5.1f}% | DimAcc: {stats['dim_accuracy']*100:5.1f}%")
+        print("-" * 80)
+        total_count = sum(s["count"] for s in type_summary.values())
+        total_solved = sum(int(s["accuracy"] * s["count"]) for s in type_summary.values())
+        print(f"[{'TOTAL':12}] Count: {total_count:3d} | Solved: {total_solved:3d} | Accuracy: {100*total_solved/max(total_count,1):5.1f}%")
+        print("=" * 80 + "\n")
 
     selected_solved = sum(r.get("selected_exact", 0) for r in rows)
     vote_solved = sum(r.get("vote_exact", 0) for r in rows)
@@ -2299,13 +2433,85 @@ def main():
         "per_pass_correlations": per_pass_correlations,
         "type_summary": type_summary,
     }
-    # Run Token Correlation Analysis
-    _print_token_correlation_analysis(all_summaries)
     
-    # Run Pass Stability Analysis
-    _print_pass_stability_analysis(all_summaries)
+    # Run per-type analysis in benchmark mode
+    if args.benchmark_mode and all_summaries:
+        task_types = sorted(set(s.get("task_type", "unknown") for s in all_summaries))
+        for tt in task_types:
+            _print_token_correlation_analysis(all_summaries, task_type=tt, title_suffix=tt.upper())
+            _print_pass_stability_analysis(all_summaries, task_type=tt, title_suffix=tt.upper())
+
+    # === NEW: Save Token Level Metrics for Statistical Modeling ===
+    if all_summaries:
+        token_dump = []
+        for summary in all_summaries:
+            task_type = summary.get("task_type", "unknown")
+            for p_info in summary.get("pass_infos", []):
+                pass_idx = p_info.get("pass", 0)
+                metrics = p_info.get("metrics", {})
+                t_metrics = metrics.get("token_metrics", {})
+                
+                # We need to pivot this: from {metric: [(val, corr)...]} to rows
+                # Assuming all lists are same length
+                if "z2" in t_metrics:
+                    length = len(t_metrics["z2"])
+                    for i in range(length):
+                        row = {
+                            "task_type": task_type,
+                            "pass": pass_idx,
+                            "correct": t_metrics["z2"][i][1],
+                            "z2": t_metrics["z2"][i][0],
+                        }
+                        if "K" in t_metrics and len(t_metrics["K"]) > i:
+                            row["K"] = t_metrics["K"][i][0]
+                        if "c" in t_metrics and len(t_metrics["c"]) > i:
+                            row["c"] = t_metrics["c"][i][0]
+                        if "z2_rank" in t_metrics and len(t_metrics["z2_rank"]) > i:
+                             row["z2_rank"] = t_metrics["z2_rank"][i][0]
+                        if "delta_surprise" in t_metrics and len(t_metrics["delta_surprise"]) > i:
+                             row["delta_surprise"] = t_metrics["delta_surprise"][i][0]
+                        
+                        token_dump.append(row)
+        
+        import json
+        with open("token_metrics.jsonl", "w") as f:
+            for row in token_dump:
+                f.write(json.dumps(row) + "\n")
+        print(f"Saved {len(token_dump)} token metrics to token_metrics.jsonl")
+
+    # Run Combined Token Correlation Analysis
+    _print_token_correlation_analysis(all_summaries, title_suffix="COMBINED")
     
-    print(json.dumps(summary, indent=2))
+    # Run Combined Pass Stability Analysis
+    _print_pass_stability_analysis(all_summaries, title_suffix="COMBINED")
+    
+    def np_encoder(obj):
+        import numpy as np
+        if isinstance(obj, np.integer):
+            return int(obj)
+        elif isinstance(obj, np.floating):
+            return float(obj)
+        elif isinstance(obj, np.ndarray):
+            return obj.tolist()
+        return str(obj)
+
+    print(json.dumps(summary, indent=2, default=np_encoder))
+
+    # Export Debug Sequences if present
+    if args.debug_task is not None:
+        debug_data = []
+        for task_res in all_summaries:
+            for pass_info in task_res.get("pass_infos", []):
+                if "metrics" in pass_info and "debug_sequence" in pass_info["metrics"]:
+                    debug_data.append({
+                        "task_idx": task_res["task_idx"],
+                        "pass_idx": pass_info.get("pass_idx", 0), # Pass info might be list? No dict.
+                        "sequence": pass_info["metrics"]["debug_sequence"]
+                    })
+        
+        with open("debug_metrics.json", "w") as f:
+            json.dump(debug_data, f, indent=2, default=np_encoder)
+        print("Saved debug metrics to debug_metrics.json")
 
 
 if __name__ == "__main__":

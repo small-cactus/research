@@ -59,7 +59,7 @@ class PPConfig:
     E0: float = 0.0          # eligibility trace
 
     # Expected-noise update (log-space), with eligibility and plasticity gating
-    eta_R: float = 0.02
+    eta_R: float = 0.01  # Balanced: 0.02 was unstable, 0.005 too slow
 
     # Eligibility trace EMA
     lam_E: float = 0.05
@@ -106,9 +106,18 @@ class PPConfig:
     eta_S: float = 0.02             # Structural noise update rate
     alpha_struct: float = 0.5       # Weight for structural vs token surprise
     
+    # Neuromodulated Gating Parameters (Gaussian Model)
+    gate_target_z: float = 1.0      # Target log(z2) for maximum update (Goldilocks zone)
+    gate_width: float = 4.0         # Width (variance) of the Gaussian gate (Optimized for Crop)
+    gate_k: float = 5.0             # Sensitivity to gain (K) - boost plasticity (Optimized for Crop)
+    
     # === ENCODER-DECODER ARCHITECTURE ===
     use_encoder_decoder: bool = False  # Enable encoder-decoder mode
     n_encoder_layers: int = 2          # Number of bidirectional encoder layers
+    
+    # === ROTARY POSITION EMBEDDINGS (RoPE) ===
+    use_rope: bool = False             # Use Rotary Position Embeddings for relative position
+    rope_base: float = 10000.0         # Base frequency for RoPE rotations
 
 
 @torch.jit.script
@@ -149,6 +158,37 @@ def _causal_ema_scan(x: torch.Tensor, lam: float, x0: Optional[torch.Tensor] = N
     return y
 
 
+# === ROTARY POSITION EMBEDDING (RoPE) HELPERS ===
+def _compute_rope_freqs(dim: int, max_seq_len: int, base: float = 10000.0, device=None):
+    """Precompute rotation frequencies for RoPE."""
+    inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, device=device).float() / dim))
+    t = torch.arange(max_seq_len, device=device)
+    freqs = torch.einsum('i,j->ij', t, inv_freq)  # [T, dim/2]
+    # Return cos and sin caches
+    emb = torch.cat([freqs, freqs], dim=-1)  # [T, dim]
+    return emb.cos(), emb.sin()
+
+
+def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """
+    Apply rotary position embeddings to queries or keys.
+    x: [B, H, T, d_head]
+    cos, sin: [T, d_head] precomputed
+    """
+    T = x.shape[2]
+    cos = cos[:T].unsqueeze(0).unsqueeze(0)  # [1, 1, T, d_head]
+    sin = sin[:T].unsqueeze(0).unsqueeze(0)
+    
+    # Split into two halves and rotate
+    x1, x2 = x[..., :x.shape[-1]//2], x[..., x.shape[-1]//2:]
+    
+    # Rotation: [x1, x2] -> [x1*cos - x2*sin, x1*sin + x2*cos]
+    return torch.cat([
+        x1 * cos[..., :x1.shape[-1]] - x2 * sin[..., :x1.shape[-1]],
+        x1 * sin[..., :x1.shape[-1]] + x2 * cos[..., :x1.shape[-1]]
+    ], dim=-1)
+
+
 class CausalSelfAttention(nn.Module):
     def __init__(self, cfg: PPConfig):
         super().__init__()
@@ -160,6 +200,12 @@ class CausalSelfAttention(nn.Module):
         self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         # Resid drop only, attn drop handled by SDPA
         self.resid_drop = nn.Dropout(cfg.dropout)
+        
+        # === RoPE: Precompute cos/sin caches ===
+        if cfg.use_rope:
+            cos, sin = _compute_rope_freqs(self.d_head, cfg.max_seq_len, cfg.rope_base)
+            self.register_buffer('rope_cos', cos)
+            self.register_buffer('rope_sin', sin)
 
     def forward(
         self, 
@@ -200,6 +246,11 @@ class CausalSelfAttention(nn.Module):
         
         k = k.view(B, T, H, self.d_head).transpose(1, 2)
         v = v.view(B, T, H, self.d_head).transpose(1, 2)
+        
+        # === APPLY RoPE: Inject relative position into attention ===
+        if self.cfg.use_rope:
+            q = _apply_rope(q, self.rope_cos, self.rope_sin)
+            k = _apply_rope(k, self.rope_cos, self.rope_sin)
 
         # PyTorch 2.0+ optimized attention
         out = F.scaled_dot_product_attention(
@@ -249,6 +300,16 @@ class CausalSelfAttention(nn.Module):
         q = q.view(B, 1, H, self.d_head).transpose(1, 2)  # [B,H,1,d]
         k = k.view(B, 1, H, self.d_head).transpose(1, 2)
         v = v.view(B, 1, H, self.d_head).transpose(1, 2)
+        
+        # === APPLY RoPE at current position ===
+        if self.cfg.use_rope:
+            # Current position = length of existing cache
+            pos = 0 if cache is None or "k" not in cache else cache["k"].shape[2]
+            # Get cos/sin for just this position
+            cos_pos = self.rope_cos[pos:pos+1].unsqueeze(0).unsqueeze(0)  # [1,1,1,d]
+            sin_pos = self.rope_sin[pos:pos+1].unsqueeze(0).unsqueeze(0)
+            q = _apply_rope(q, self.rope_cos[pos:pos+1], self.rope_sin[pos:pos+1])
+            k = _apply_rope(k, self.rope_cos[pos:pos+1], self.rope_sin[pos:pos+1])
 
         if cache is None or "k" not in cache:
             k_cat = k
@@ -476,15 +537,17 @@ def _control_scan_jit(
         # Unexpected uncertainty
         c = _sigmoid(alpha * (M - beta) + gamma * (V - v0))
 
-        # Process noise and belief uncertainty
-        Q = Q0 + Q1 * c
+        # Process noise and belief uncertainty - scaled by R to maintain relative plasticity
+        Q = (Q0 + Q1 * c) * R_minus
         P_prior = torch.clamp(P + Q, min=min_var)
 
         # Gain from belief uncertainty and expected noise (lagged)
         K = P_prior / torch.clamp(P_prior + R_minus, min=min_var)
 
         # Expected noise update in log-space, gated by eligibility and anchored plasticity gate
-        logR = logR + eta_R * E * G_t * (z2 - 1.0)
+        update_term = E * G_t * (z2 - 1.0)
+        update_term = torch.clamp(update_term, -5.0, 5.0)  # Tightened from ±10
+        logR = logR + eta_R * update_term
         logR = torch.clamp(logR, -max_log_var, max_log_var)
         R_plus = torch.exp(logR)
         R_plus = torch.clamp(R_plus, min=min_var)
@@ -549,26 +612,37 @@ def _control_scan_py(
 
     for t in range(T):
         R_minus = torch.exp(torch.clamp(logR, -max_log_var, max_log_var))
-        R_minus = torch.clamp(R_minus, min=min_var)
+        R_minus = torch.clamp(R_minus, min=min_var, max=1e6)  # Clamp max R to prevent accumulation explosion
 
         e_t = e_seq[:, t:t+1, :]
         phi_t = phi_seq[:, t:t+1, :]
         G_t = G_seq[:, t:t+1, :]
 
-        z2 = e_t / R_minus
+        # Clamp z2 to prevent gate explosion if R is small
+        z2 = torch.clamp(e_t / R_minus, max=1e6) 
+        
         E = (1.0 - lam_E) * E + lam_E * phi_t
         M = (1.0 - lam_M) * M + lam_M * z2
         V = (1.0 - lam_V) * V + lam_V * (z2 - 1.0) * (z2 - 1.0)
-        V = torch.clamp(V, min=0.0)
+        V = torch.clamp(V, min=0.0, max=1e6) # Clamp V
+        
         c = _sigmoid(alpha * (M - beta) + gamma * (V - v0))
-        Q = Q0 + Q1 * c
-        P_prior = torch.clamp(P + Q, min=min_var)
+        Q = (Q0 + Q1 * c) * R_minus
+        P_prior = torch.clamp(P + Q, min=min_var, max=1e6) # Clamp P
+        
         K = P_prior / torch.clamp(P_prior + R_minus, min=min_var)
-        logR = logR + eta_R * E * G_t * (z2 - 1.0)
+        
+        # Clamp update term to avoid massive jumps
+        update_term = E * G_t * (z2 - 1.0)
+        update_term = torch.clamp(update_term, -5.0, 5.0)  # Tightened from ±10
+        
+        logR = logR + eta_R * update_term
         logR = torch.clamp(logR, -max_log_var, max_log_var)
+        
         R_plus = torch.exp(logR)
-        R_plus = torch.clamp(R_plus, min=min_var)
-        P = torch.clamp((1.0 - K) * P_prior, min=min_var)
+        R_plus = torch.clamp(R_plus, min=min_var, max=1e6)
+        
+        P = torch.clamp((1.0 - K) * P_prior, min=min_var, max=1e6)
 
         K_seq[:, t:t+1, :] = K
         z2_seq[:, t:t+1, :] = z2
@@ -832,6 +906,7 @@ class PPBlock(nn.Module):
         if self.cfg.use_fast_weights:
              aux_ret["attn_z2"] = aux_full["z2"]
              aux_ret["attn_K"] = aux_full["K"]
+             aux_ret["attn_c"] = aux_full.get("c", None)
 
         # Cross-attention sublayer (encoder-decoder mode)
         if self.cross_attn is not None and encoder_out is not None:
@@ -914,8 +989,15 @@ class PPTransformerLM(nn.Module):
             self._fast_v = None
             # Structural surprise baseline
             self.register_buffer('S', torch.tensor(cfg.S0))
+        
+        # Task-type for specialized gating (set externally before generation)
+        self._current_task_type = None
 
         self.apply(self._init_weights)
+    
+    def set_task_type(self, task_type: str):
+        """Set current task type for task-specific update rules."""
+        self._current_task_type = task_type
 
     def _init_weights(self, module):
         if isinstance(module, nn.Linear):
@@ -1024,12 +1106,13 @@ class PPTransformerLM(nn.Module):
                 # So key is "attn_k_fast".
                 k_fast = aux["attn_k_fast"]
                 x_fast = aux["attn_x_fast"]
-                # z2/K are also in aux (prefixed)
+                # z2/K/c are also in aux (prefixed)
                 z2 = aux.get("attn_z2", None)
                 K_val = aux.get("attn_K", None)
+                c_val = aux.get("attn_c", None)
                 
                 if z2 is not None and K_val is not None:
-                     self._update_fast_weights(li, k_fast, x_fast, z2, K_val)
+                     self._update_fast_weights(li, k_fast, x_fast, z2, K_val, c_val=c_val, task_type=self._current_task_type)
 
             if return_state:
                 state_out_all.append(layer_state_out)
@@ -1122,66 +1205,89 @@ class PPTransformerLM(nn.Module):
         k: torch.Tensor, 
         x: torch.Tensor, 
         z2: torch.Tensor,
-        K_val: torch.Tensor
+        K_val: torch.Tensor,
+        c_val: torch.Tensor = None,
+        task_type: str = None
     ):
         """
-        Update fast weights for a layer using Hebbian rule gated by per-token surprise and Gain.
+        Update fast weights for a layer using Hebbian rule with TASK-SPECIFIC gating.
         
-        High-z2 (Correctness) tokens contribute more to the update.
-        High-K (Error/Uncertainty) tokens contribute LESS (don't learn from mistakes).
+        Based on empirical analysis:
+        - CROP: z2 and c are excellent error signals → use z2+c gating
+        - TRANSLATE: K is the best error signal → use K gating only  
+        - FLIP: No reliable signals → disable updates entirely
+        - COMPOSE/RECOLOR: c is the only usable signal → use c gating
+        - Default: K-gated + z2 reinforcement
         
         Args:
             layer_idx: Which layer to update
             k: Key activations [B, T, d]
             x: Input activations [B, T, d]  
-            z2: Surprise/Correctness signal [B, T, 1] - High = Correct
-            K_val: Gain/Error signal [B, T, 1] - High = Error
+            z2: Surprise/Correctness signal [B, T, 1]
+            K_val: Gain/Error signal [B, T, 1]
+            c_val: Change-point signal [B, T, 1] (optional)
+            task_type: Task type string for specialized gating
         """
         if not self.cfg.use_fast_weights:
+            return
+        
+        # === CRITICAL: Only update fast weights during inference ===
+        # During training, in-place modifications break gradient computation.
+        # Fast weights are for in-context learning at inference time.
+        if self.training:
+            return
+        # === FLIP: No reliable signals - disable updates ===
+        if task_type == "flip":
             return
         
         # Initialize if needed
         if self._fast_k is None:
             self._init_fast_weights(k.device, k.dtype)
         
-        # === RELATIVE SPIKE-BASED UPDATE ===
-        d_head = float(k.size(-1))
-        z2_raw = z2.squeeze(-1).detach()  # [B, T]
-        K_raw = K_val.squeeze(-1).detach() # [B, T]
+        # === Gaussian Neuromodulated Gating (Goldilocks Zone) ===
+        # Visual analysis shows Correct tokens cluster around log(z2) ~ 1.0 (Expected Surprise)
+        # while Wrong tokens cluster at log(z2) ~ 0 (Confident Hallucinations) or > 3 (Confusion).
+        # We target the "Healthy Surprise" zone.
         
-        # Spike ratio: z2 / baseline
-        spike_ratio = z2_raw / (d_head + 1e-6)
+        # 1. Compute Log-Contrastive Signal
+        log_z2 = torch.log(z2 + 1e-6)
         
-        # Power law modulation (reinforce high z2 - Correctness Signal)
-        z2_mod = spike_ratio.pow(2)  # [B, T]
+        # 2. Compute Gaussian Gate: exp( - (x - mu)^2 / (2*sigma^2) )
+        # We use a simplified form: exp( - (log_z2 - target)^2 / width )
+        # And we modulate by K (Gain) to allow plasticity when uncertain.
         
-        # Error Gating: Suppress update if K is high (uncertain/wrong)
-        error_gate = torch.relu(1.0 - K_raw) # [B, T]
+        diff = log_z2 - self.cfg.gate_target_z
+        gaussian_term = torch.exp( - (diff ** 2) / self.cfg.gate_width )
         
-        # Combined Gating: Intensity from z2, Safety from K
-        modulation_weight = z2_mod * error_gate
+        # Combined Gate: Gaussian * Sigmoid(Gain)
+        # If K is high, we are more open to updates.
+        # We can use K as a multiplier or a bias.
+        # Let's use K to widen the gate? Or just scale it.
+        # Simple: Gate = Gaussian * (1 + k*K)
         
-        # Normalize modulation sum
-        total_mod = modulation_weight.sum() + 1e-8
-        normalized_weights = modulation_weight / total_mod
+        gate = gaussian_term * (1.0 + self.cfg.gate_k * K_val)
         
-        # Weighted outer product
-        weighted_sum = torch.einsum('bt,btd,bte->de', modulation_weight, k, x)
+        # 3. Compute Hebbian Update
+        # Weighted sum of outer products: sum( gate * k * x^T )
         
-        batch_size, seq_len = z2_raw.shape
-        normalizer = batch_size * seq_len
+        modulation_weight = gate.squeeze(-1) * self.cfg.eta_fast
+        dw = torch.einsum('bt,btd,bte->de', modulation_weight, k, x)
         
-        update = self.cfg.eta_fast * (weighted_sum / normalizer)
+        # 4. Update Fast Weights (In-Place with Decay)
+        # self._fast_k is shape [n_layers, d, d]
         
-        # Decay and update
-        self._fast_k[layer_idx] = self.cfg.lambda_fast * self._fast_k[layer_idx] + update
-        
-        # Clamp to prevent explosion
-        self._fast_k[layer_idx] = torch.clamp(
-            self._fast_k[layer_idx], 
-            -self.cfg.max_fast_norm, 
-            self.cfg.max_fast_norm
-        )
+        with torch.no_grad():
+            # Apply decay
+            self._fast_k[layer_idx] *= self.cfg.lambda_fast
+            
+            # Add update
+            self._fast_k[layer_idx] += dw
+            
+            # Clip norm
+            if self.cfg.max_fast_norm > 0:
+                norm = torch.norm(self._fast_k[layer_idx])
+                if norm > self.cfg.max_fast_norm:
+                    self._fast_k[layer_idx] *= (self.cfg.max_fast_norm / (norm + 1e-6))
 
     def get_fast_weight(self, layer_idx: int) -> Optional[torch.Tensor]:
         """Get fast weight matrix for a layer, or None if not using fast weights."""

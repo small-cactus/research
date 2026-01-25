@@ -1,0 +1,24 @@
+Loaded 16 token samples.
+analyzing features: ['z2', 'log_z2', 'z2_rank', 'delta_surprise', 'c', 'K']
+
+Individual Feature ROC AUC (ability to distinguish wrong vs correct):
+  z2             : AUC = 0.6429  (>0.5 means higher val -> Correct, <0.5 means higher val -> Wrong)
+  log_z2         : AUC = 0.6429  (>0.5 means higher val -> Correct, <0.5 means higher val -> Wrong)
+  z2_rank        : AUC = 0.5000  (>0.5 means higher val -> Correct, <0.5 means higher val -> Wrong)
+  delta_surprise : AUC = 0.1786  (>0.5 means higher val -> Correct, <0.5 means higher val -> Wrong)
+  c              : AUC = 0.0000  (>0.5 means higher val -> Correct, <0.5 means higher val -> Wrong)
+  K              : AUC = 0.6071  (>0.5 means higher val -> Correct, <0.5 means higher val -> Wrong)
+
+Logistic Regression (predicting Correctness):
+Coefficients (Normalized):
+  z2             : -0.0349
+  log_z2         : 0.3984
+  z2_rank        : 0.3839
+  delta_surprise : -0.5556
+  c              : -1.5722
+  K              : -0.1364
+  Intercept      : -1.3778
+Model Accuracy: 1.0000
+
+Suggested Gating Function (Sigmoid argument):
+Logit = -1.38 + (-0.03 * z2_norm) + (+0.40 * log_z2_norm) + (+0.38 * z2_rank_norm) + (-0.56 * delta_surprise_norm) + (-1.57 * c_norm) + (-0.14 * K_norm)
