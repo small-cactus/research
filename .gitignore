@@ -1,1 +1,14 @@
-/__pycache__
+__pycache__/
+outputs/
+data/
+checkpoints/
+benchmark_plots/
+stability_plots/
+data_test/
+*.pyc
+*.log
+*.png
+*.csv
+*.jsonl
+*.pt
+*.npy
