@@ -1920,13 +1920,15 @@ def _focused2_main():
     normal_losses = {}
 
     def _emit(record, variant, model_type, dataset_name, eval_mode, reset_mode):
+        def _fmt(v, fmt):
+            return "   -   " if v is None else format(v, fmt)
         record["variant"] = variant
         jsonl.write(json.dumps(record, separators=(",", ":")) + "\n")
         records[(model_type, dataset_name, eval_mode, reset_mode, variant)] = record
         print(
             f"{model_type:<12} {dataset_name:<12} {variant:<18} {eval_mode:<22} {reset_mode:<9} "
-            f"{record['loss']:>8.4f} {record['ppl']:>9.2f} {record['bpc']:>6.3f} {record['adaptation_delta']:>8.4f} "
-            f"{record['top1_acc']:>6.3f} {record['top5_acc']:>6.3f} {record['mean_logit_entropy']:>7.3f} {record['brier']:>7.4f}"
+            f"{_fmt(record.get('loss'), '>8.4f')} {_fmt(record.get('ppl'), '>9.2f')} {_fmt(record.get('bpc'), '>6.3f')} {_fmt(record.get('adaptation_delta'), '>8.4f')} "
+            f"{_fmt(record.get('top1_acc'), '>6.3f')} {_fmt(record.get('top5_acc'), '>6.3f')} {_fmt(record.get('mean_logit_entropy'), '>7.3f')} {_fmt(record.get('brier'), '>7.4f')}"
         )
 
     datasets = [("Normal", "val.bin"), ("Shifted", "test_shifted.bin")]

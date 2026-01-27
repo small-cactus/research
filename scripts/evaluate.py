@@ -17,7 +17,6 @@ sys.path.insert(0, ROOT)
 from src.models.standard_transformer import StandardTransformer, StandardConfig
 from src.models.standard_transformer_plus import StandardPlusTransformer, StandardPlusConfig
 from src.models.precision_transformer_internal import PPTransformerLM as PPTransformerLM_Internal, PPConfig as PPConfig_Internal
-from src.models.simple_gate_transformer import SimpleGateTransformer, SimpleGateConfig
 from src.data.generate_data import _arc2_task_generator, ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
 from src.utils import paths
 from src.utils.checkpoints import normalize_state_dict
@@ -298,12 +297,6 @@ def evaluate(args):
                 n_layers=n_layers, n_heads=n_heads, d_model=d_model,
             )
             return PPTransformerLM(config)
-        elif model_type == 'simple_gate':
-            config = SimpleGateConfig(
-                vocab_size=vocab_size, max_seq_len=max_seq_len,
-                n_layers=n_layers, n_heads=n_heads, d_model=d_model
-            )
-            return SimpleGateTransformer(config)
         return None
 
     model = get_model(args.model_type, args.vocab_size, args.block_size, args.n_layers, args.n_heads, args.d_model, args.use_normal_precision)
@@ -652,7 +645,7 @@ def evaluate(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--normal', action='store_true', help="Run the full 'normal' evaluation suite (Standard vs Precision on Val/Shifted/Random).")
-    parser.add_argument('--model_type', type=str, default=None, choices=['standard', 'standard_plus', 'precision', 'simple_gate'], help="Model type (required unless --normal).")
+    parser.add_argument('--model_type', type=str, default=None, choices=['standard', 'standard_plus', 'precision'], help="Model type (required unless --normal).")
     parser.add_argument('--use_normal_precision', action='store_true', help="Use the full precision_transformer.py implementation (not internal).")
     parser.add_argument('--d_model', type=int, default=None)
     parser.add_argument('--checkpoint_dir', type=str, default=str(paths.CHECKPOINT_DIR))
@@ -798,13 +791,6 @@ if __name__ == '__main__':
                 args.n_layers = PPConfig.n_layers
             if args.n_heads is None:
                 args.n_heads = PPConfig.n_heads
-        elif args.model_type == 'simple_gate':
-            if args.d_model is None:
-                args.d_model = SimpleGateConfig.d_model
-            if args.n_layers is None:
-                args.n_layers = SimpleGateConfig.n_layers
-            if args.n_heads is None:
-                args.n_heads = SimpleGateConfig.n_heads
 
         res = evaluate(args)
         
