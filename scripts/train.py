@@ -19,9 +19,10 @@ sys.path.insert(0, ROOT)
 
 # Import models
 from src.models.standard_transformer import StandardTransformer, StandardConfig
-from src.models.precision_transformer_internal import PPTransformerLM, PPConfig
+from src.models.precision_transformer_internal import PPTransformerLM as PPTransformerLM_Internal, PPConfig as PPConfig_Internal
 from src.data.generate_data import ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
 from src.utils import paths
+from src.utils.checkpoints import unwrap_model
 
 def _arc2_special_tokens(vocab_size):
     names = ["TASK_START", "TASK_END", "TRAIN", "TEST", "PAIR", "INPUT", "OUTPUT"]
@@ -222,7 +223,7 @@ def _arc2_generate_grid(model, model_type, prefix_tokens, args, device, generato
     context = torch.tensor(prefix_tokens, dtype=torch.long, device=device).unsqueeze(0)
     with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
         if model_type == "precision":
-            logits, _ = model(context, return_aux=False, return_full_states=False, force_r_value=args.force_r, encoder_out=encoder_out, encoder_mask=encoder_mask)
+            logits, _, _ = model(context, return_aux=False, return_full_states=False, encoder_out=encoder_out, encoder_mask=encoder_mask)
         else:
             logits, _ = model(context)
     h = _sample_next_token_masked(logits[:, -1, :], list(range(1, args.arc_max_grid + 1)), temperature, top_k, generator)
@@ -230,7 +231,7 @@ def _arc2_generate_grid(model, model_type, prefix_tokens, args, device, generato
 
     with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
         if model_type == "precision":
-            logits, _ = model(context, return_aux=False, return_full_states=False, force_r_value=args.force_r, encoder_out=encoder_out, encoder_mask=encoder_mask)
+            logits, _, _ = model(context, return_aux=False, return_full_states=False, encoder_out=encoder_out, encoder_mask=encoder_mask)
         else:
             logits, _ = model(context)
     w = _sample_next_token_masked(logits[:, -1, :], list(range(1, args.arc_max_grid + 1)), temperature, top_k, generator)
@@ -241,7 +242,7 @@ def _arc2_generate_grid(model, model_type, prefix_tokens, args, device, generato
     for _ in range(total):
         with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
             if model_type == "precision":
-                logits, _ = model(context, return_aux=False, return_full_states=False, force_r_value=args.force_r, encoder_out=encoder_out, encoder_mask=encoder_mask)
+                logits, _, _ = model(context, return_aux=False, return_full_states=False, encoder_out=encoder_out, encoder_mask=encoder_mask)
             else:
                 logits, _ = model(context)
         tok = _sample_next_token_masked(logits[:, -1, :], list(range(0, 10)), temperature, top_k, generator)
@@ -272,7 +273,6 @@ def _stream_prefix(model, prefix, args, device, state_in=None, gate_state=None, 
             cache=None,
             state_in=state_in,
             gate_state=gate_state,
-            force_r_value=args.force_r,
             encoder_out=encoder_out,
             encoder_mask=encoder_mask
         )
@@ -290,7 +290,6 @@ def _stream_generate_grid(model, prefix_cache, state_in, gate_state, args, devic
             cache=prefix_cache,
             state_in=state_in,
             gate_state=gate_state,
-            force_r_value=args.force_r,
             encoder_out=encoder_out,
             encoder_mask=encoder_mask
         )
@@ -302,7 +301,6 @@ def _stream_generate_grid(model, prefix_cache, state_in, gate_state, args, devic
             cache=prefix_cache,
             state_in=state_in,
             gate_state=gate_state,
-            force_r_value=args.force_r,
             encoder_out=encoder_out,
             encoder_mask=encoder_mask
         )
@@ -318,7 +316,6 @@ def _stream_generate_grid(model, prefix_cache, state_in, gate_state, args, devic
                 cache=prefix_cache,
                 state_in=state_in,
                 gate_state=gate_state,
-                force_r_value=args.force_r,
                 encoder_out=encoder_out,
                 encoder_mask=encoder_mask
             )
@@ -475,7 +472,7 @@ def _arc2_calib_metrics_from_data(model, data, args, device, max_tasks):
                 with torch.no_grad():
                     with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
                         encoder_out = model.encode(enc_t)
-                        logits, aux = model(dec_t, encoder_out=encoder_out, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+                        logits, aux = model(dec_t, encoder_out=encoder_out, return_aux=True, return_full_states=True)
                 
                 # Create mask for output tokens only (all of decoder output)
                 mask = torch.ones(1, len(gt_tokens), dtype=torch.bool, device=device)
@@ -488,7 +485,7 @@ def _arc2_calib_metrics_from_data(model, data, args, device, max_tasks):
                 x = torch.tensor(full_seq, dtype=torch.long, device=device).unsqueeze(0)
                 with torch.no_grad():
                     with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
-                        logits, aux = model(x, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+                        logits, aux = model(x, return_aux=True, return_full_states=True)
                 
                 # Build output mask
                 mask = _arc2_loss_mask(full_seq, special, args.arc_max_grid)
@@ -572,7 +569,7 @@ def _arc2_proxy_metrics_from_data(model, data, args, device, max_tasks):
                 with torch.no_grad():
                     with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
                         encoder_out = model.encode(enc_t)
-                        logits, aux = model(dec_t, encoder_out=encoder_out, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+                        logits, aux = model(dec_t, encoder_out=encoder_out, return_aux=True, return_full_states=True)
                 
                 mask = torch.ones(1, len(gt_tokens), dtype=torch.bool, device=device)
                 logits_t = logits
@@ -584,7 +581,7 @@ def _arc2_proxy_metrics_from_data(model, data, args, device, max_tasks):
                 x = torch.tensor(full_seq, dtype=torch.long, device=device).unsqueeze(0)
                 with torch.no_grad():
                     with autocast(dtype=torch.bfloat16, enabled=args.bf16 and device == 'cuda'):
-                        logits, aux = model(x, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+                        logits, aux = model(x, return_aux=True, return_full_states=True)
                 
                 mask = _arc2_loss_mask(full_seq, special, args.arc_max_grid)
                 mask = torch.tensor(mask, device=device).view(1, -1)[:, 1:].bool()
@@ -767,7 +764,7 @@ def get_batch_arc2_enc_dec(data, batch_size, block_size, device, special, max_gr
     return enc_idx, enc_mask, dec_idx, dec_tgt
 
 @torch.no_grad()
-def estimate_loss(model, eval_iters, train_data, val_data, batch_size, block_size, device):
+def estimate_loss(model, eval_iters, train_data, val_data, batch_size, block_size, device, model_type):
     out = {}
     model.eval()
     for split, data in [('train', train_data), ('val', val_data)]:
@@ -775,7 +772,7 @@ def estimate_loss(model, eval_iters, train_data, val_data, batch_size, block_siz
         for k in range(eval_iters):
             X, Y = get_batch(data, batch_size, block_size, device)
             with autocast(dtype=torch.bfloat16, enabled=(device == 'cuda')):
-                if isinstance(model, PPTransformerLM):
+                if model_type == 'precision':
                     logits, _ = model(X, return_aux=False)
                 else:
                     logits, _ = model(X)
@@ -818,20 +815,36 @@ def train(args):
     if args.model_type == 'standard':
         config = StandardConfig(
             vocab_size=vocab_size, max_seq_len=block_size,
-            n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model, dropout=0.0 # No dropout for synthetic usually better
+            n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model
         )
         model = StandardTransformer(config)
     elif args.model_type == 'precision':
+        if args.use_normal_precision:
+            from src.models.precision_transformer import PPTransformerLM, PPConfig
+        else:
+            PPTransformerLM, PPConfig = PPTransformerLM_Internal, PPConfig_Internal
         config = PPConfig(
             vocab_size=vocab_size, max_seq_len=block_size,
-            n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model, dropout=0.0,
+            n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
         )
         model = PPTransformerLM(config)
     else:
         raise ValueError("Unknown model type")
     
     model.to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    if args.compile:
+        if hasattr(torch, "compile"):
+            print("Compiling model with torch.compile (control scan is compiler-disabled).")
+            model = torch.compile(model)
+        else:
+            print("torch.compile not available; running without compilation.")
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=args.learning_rate,
+        betas=(args.adam_beta1, args.adam_beta2),
+        eps=args.adam_eps,
+        weight_decay=args.weight_decay,
+    )
     
     use_arc2_mask = args.arc2_only_test_output or os.path.basename(os.path.normpath(args.data_dir)).lower() == "arc2"
     arc2_special = _arc2_special_tokens(args.vocab_size) if use_arc2_mask else None
@@ -846,6 +859,18 @@ def train(args):
     
     t0 = time.time()
     
+    def get_lr(it):
+        if args.lr_decay_iters is None:
+            return args.learning_rate
+        if it < args.warmup_iters:
+            return args.learning_rate * float(it + 1) / float(max(1, args.warmup_iters))
+        if it > args.lr_decay_iters:
+            return args.lr_min
+        # cosine decay to lr_min
+        decay_ratio = (it - args.warmup_iters) / float(max(1, args.lr_decay_iters - args.warmup_iters))
+        coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
+        return args.lr_min + coeff * (args.learning_rate - args.lr_min)
+
     while iter_num < args.max_iters:
         # Evaluation
         if iter_num % args.eval_interval == 0:
@@ -863,7 +888,7 @@ def train(args):
                         args,
                     )
             else:
-                losses = estimate_loss(model, args.eval_iters, train_data, val_data, args.batch_size, block_size, device)
+                losses = estimate_loss(model, args.eval_iters, train_data, val_data, args.batch_size, block_size, device, args.model_type)
             if use_arc2_mask:
                 tr = losses["train"]
                 va = losses["val"]
@@ -901,12 +926,12 @@ def train(args):
                 if better:
                     best_val_loss = val_score
                     print(f"Saving checkpoint to {args.checkpoint_dir}/{args.model_type}_best.pt")
-                    torch.save(model.state_dict(), os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt"))
+                    torch.save(unwrap_model(model).state_dict(), os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt"))
             else:
                 if losses['val'] < best_val_loss:
                     best_val_loss = losses['val']
                     print(f"Saving checkpoint to {args.checkpoint_dir}/{args.model_type}_best.pt")
-                    torch.save(model.state_dict(), os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt"))
+                    torch.save(unwrap_model(model).state_dict(), os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt"))
                 
         # Training step
         if use_arc2_mask:
@@ -925,7 +950,7 @@ def train(args):
                     continue
                 
                 do_calib = args.surprise_calib and (iter_num % args.surprise_calib_interval == 0)
-                if isinstance(model, PPTransformerLM):
+                if args.model_type == 'precision':
                     with autocast(dtype=torch.bfloat16, enabled=use_bf16):
                         encoder_out = model.encode(enc_idx, mask=enc_mask)
                         logits, aux = model(
@@ -957,13 +982,12 @@ def train(args):
                     iter_num += 1
                     continue
                 do_calib = args.surprise_calib and (iter_num % args.surprise_calib_interval == 0)
-                if isinstance(model, PPTransformerLM):
+                if args.model_type == 'precision':
                     with autocast(dtype=torch.bfloat16, enabled=use_bf16):
                         logits, aux = model(
                             X,
                             return_aux=do_calib,
                             return_full_states=do_calib,
-                            force_r_value=args.force_r,
                         )
                 else:
                     with autocast(dtype=torch.bfloat16, enabled=use_bf16):
@@ -975,7 +999,7 @@ def train(args):
                     iter_num += 1
                     continue
                 loss = (loss_t * mask).sum() / denom
-                if do_calib and isinstance(model, PPTransformerLM):
+                if do_calib and args.model_type == 'precision':
                     z2 = aux.get("layer0_attn_z2")
                     if z2 is not None:
                         z2 = z2[:, 1:, :].squeeze(-1)
@@ -999,7 +1023,7 @@ def train(args):
                             loss = loss + args.surprise_calib_weight * calib_loss
         else:
             X, Y = get_batch(train_data, args.batch_size, block_size, device)
-            if isinstance(model, PPTransformerLM):
+            if args.model_type == 'precision':
                 with autocast(dtype=torch.bfloat16, enabled=use_bf16):
                     logits, aux = model(X, return_aux=True)
                     loss = F.cross_entropy(logits.view(-1, logits.size(-1)), Y.view(-1))
@@ -1010,7 +1034,11 @@ def train(args):
             
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+        # Update LR each step for warmup/decay
+        lr = get_lr(iter_num) if args.lr_decay_iters is not None else args.learning_rate
+        for param_group in optimizer.param_groups:
+            param_group["lr"] = lr
         optimizer.step()
         
         iter_num += 1
@@ -1022,7 +1050,7 @@ def train(args):
             
             # Extract metrics if available
             metrics_str = ""
-            if isinstance(model, PPTransformerLM) and 'aux' in locals():
+            if args.model_type == 'precision' and 'aux' in locals():
                 z2 = aux.get("layer0_attn_z2_mean", torch.tensor(0.0)).item()
                 K = aux.get("layer0_attn_K_mean", torch.tensor(0.0)).item()
                 metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}, grad_norm: {norm:.4f}"
@@ -1033,6 +1061,7 @@ def train(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--normal', action='store_true', help="Use run_experiment --normal training defaults.")
     parser.add_argument('--model_type', type=str, required=True, choices=['standard', 'precision'])
     parser.add_argument('--data_dir', type=str, default=str(paths.DATA_DIR))
     parser.add_argument('--dataset', type=str, choices=['normal', 'shifted', 'noise', 'recursive', 'associative', 'arc2'], help="Dataset shorthand (sets data_dir).")
@@ -1043,10 +1072,19 @@ if __name__ == '__main__':
     parser.add_argument('--eval_interval', type=int, default=250)
     parser.add_argument('--eval_iters', type=int, default=50)
     parser.add_argument('--learning_rate', type=float, default=3e-3) # Standard transformer LR
+    parser.add_argument('--weight_decay', type=float, default=0.01)
+    parser.add_argument('--grad_clip', type=float, default=1.0)
+    parser.add_argument('--adam_beta1', type=float, default=0.9)
+    parser.add_argument('--adam_beta2', type=float, default=0.999)
+    parser.add_argument('--adam_eps', type=float, default=1e-8)
+    parser.add_argument('--warmup_iters', type=int, default=0)
+    parser.add_argument('--lr_min', type=float, default=0.0)
+    parser.add_argument('--lr_decay_iters', type=int, default=None)
     parser.add_argument('--vocab_size', type=int, default=4096)
-    parser.add_argument('--n_layers', type=int, default=4)
-    parser.add_argument('--n_heads', type=int, default=4)
-    parser.add_argument('--d_model', type=int, default=64) # Small model for fast iteration
+    parser.add_argument('--n_layers', type=int, default=None)
+    parser.add_argument('--n_heads', type=int, default=None)
+    parser.add_argument('--d_model', type=int, default=None)
+    parser.add_argument('--use_normal_precision', action='store_true', help="Use the full precision_transformer.py implementation (not internal).")
     parser.add_argument('--arc2_only_test_output', action='store_true', help="Train only on ARC2 test output tokens.")
     parser.add_argument('--arc2_resample', type=int, default=10, help="Max resample attempts to find ARC2 test output tokens.")
     parser.add_argument('--arc_max_grid', type=int, default=ARC2_MAX_GRID, help="Max ARC grid size for parsing output spans.")
@@ -1066,16 +1104,101 @@ if __name__ == '__main__':
     parser.add_argument('--surprise_calib_interval', type=int, default=10, help="Apply surprise calibration loss every N steps.")
     parser.add_argument('--surprise_calib_max_tokens', type=int, default=2048, help="Max tokens for calibration loss (subsample if larger).")
     parser.add_argument('--bf16', action='store_true', help="Use BF16 mixed precision on CUDA.")
+    parser.add_argument('--compile', action='store_true', help="Use torch.compile for model (precision recommended).")
     
     # === NEW: Relational Learning System ===
     
     # === ENCODER-DECODER ARCHITECTURE ===
     
     args = parser.parse_args()
+    argv = sys.argv[1:]
+    def _arg_provided(name):
+        return any(a == name or a.startswith(name + "=") for a in argv)
+
+    if args.normal:
+        # Mirror run_experiment.py --normal defaults when not explicitly provided.
+        if not _arg_provided("--dataset"):
+            args.dataset = "normal"
+        if not _arg_provided("--d_model"):
+            args.d_model = 256
+        if not _arg_provided("--n_layers"):
+            args.n_layers = 4
+        if not _arg_provided("--n_heads"):
+            args.n_heads = 8
+        if not _arg_provided("--batch_size"):
+            args.batch_size = 64
+        if not _arg_provided("--learning_rate"):
+            args.learning_rate = 3e-4
+        if not _arg_provided("--weight_decay"):
+            args.weight_decay = 0.01
+        if not _arg_provided("--grad_clip"):
+            args.grad_clip = 1.0
+        if not _arg_provided("--adam_beta1"):
+            args.adam_beta1 = 0.9
+        if not _arg_provided("--adam_beta2"):
+            args.adam_beta2 = 0.999
+        if not _arg_provided("--adam_eps"):
+            args.adam_eps = 1e-8
+        if not _arg_provided("--warmup_iters"):
+            args.warmup_iters = 200
+        if not _arg_provided("--lr_min"):
+            args.lr_min = 1e-3
+        if not _arg_provided("--max_iters"):
+            args.max_iters = 1500
+        if not _arg_provided("--eval_interval"):
+            args.eval_interval = 100
+
     if args.dataset:
         if args.dataset == 'arc2':
             args.data_dir = str(paths.DATA_DIR / "arc2")
         else:
             args.data_dir = str(paths.DATA_DIR)
+    if args.lr_decay_iters is None:
+        args.lr_decay_iters = args.max_iters
+    if args.model_type == 'standard':
+        if args.d_model is None:
+            args.d_model = StandardConfig.d_model
+        if args.n_layers is None:
+            args.n_layers = StandardConfig.n_layers
+        if args.n_heads is None:
+            args.n_heads = StandardConfig.n_heads
+    elif args.model_type == 'precision':
+        if args.d_model is None:
+            args.d_model = PPConfig.d_model
+        if args.n_layers is None:
+            args.n_layers = PPConfig.n_layers
+        if args.n_heads is None:
+            args.n_heads = PPConfig.n_heads
     
+    print("\nTRAINING HYPERPARAMS")
+    print("-" * 60)
+    print(f"model_type        : {args.model_type}")
+    print(f"data_dir          : {args.data_dir}")
+    print(f"vocab_size        : {args.vocab_size}")
+    print(f"d_model           : {args.d_model}")
+    print(f"n_layers          : {args.n_layers}")
+    print(f"n_heads           : {args.n_heads}")
+    print(f"block_size        : {args.block_size}")
+    print(f"batch_size        : {args.batch_size}")
+    print(f"learning_rate     : {args.learning_rate}")
+    print(f"weight_decay      : {args.weight_decay}")
+    print(f"grad_clip         : {args.grad_clip}")
+    print(f"adam_beta1        : {args.adam_beta1}")
+    print(f"adam_beta2        : {args.adam_beta2}")
+    print(f"adam_eps          : {args.adam_eps}")
+    print(f"warmup_iters      : {args.warmup_iters}")
+    print(f"lr_min            : {args.lr_min}")
+    print(f"lr_decay_iters    : {args.lr_decay_iters}")
+    print(f"max_iters         : {args.max_iters}")
+    print(f"eval_interval     : {args.eval_interval}")
+    if args.arc2_only_test_output or os.path.basename(os.path.normpath(args.data_dir)).lower() == "arc2":
+        print(f"arc2_only_test_output : {args.arc2_only_test_output}")
+        print(f"arc2_eval_iters       : {args.arc2_eval_iters}")
+        print(f"arc2_eval_passes      : {args.arc2_eval_passes}")
+        print(f"arc2_eval_attempts    : {args.arc2_eval_attempts}")
+        print(f"arc2_eval_temperature : {args.arc2_eval_temperature}")
+        print(f"arc2_eval_top_k       : {args.arc2_eval_top_k}")
+        print(f"arc2_eval_seed        : {args.arc2_eval_seed}")
+    print("-" * 60 + "\n")
+
     train(args)

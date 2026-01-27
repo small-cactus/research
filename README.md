@@ -29,7 +29,7 @@ python scripts/run_experiment.py --fast --dataset normal --d_model 64
 ```
 Quick eval modes:
 - `--fast`: 100 steps, evaluates `val.bin` and `test_shifted.bin` only (plus any `--extra_eval` datasets).
-- `--normal`: 1000 steps with the same quick eval set **plus** a random-injected dataset (`test_random_injected.bin`). You can add more via `--extra_eval noise recursive` etc.
+- `--normal`: 1500 steps with the same quick eval set **plus** a random-injected dataset (`test_random_injected.bin`). You can add more via `--extra_eval noise recursive` etc.
 
 ## Repository Layout
 

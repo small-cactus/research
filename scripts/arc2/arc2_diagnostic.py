@@ -13,6 +13,7 @@ sys.path.insert(0, ROOT)
 from src.models.precision_transformer import PPTransformerLM, PPConfig
 from src.data.generate_data import ARC2_MAX_GRID
 from src.utils import paths
+from src.utils.checkpoints import normalize_state_dict
 
 def _arc2_special_tokens(vocab_size):
     return {
@@ -55,7 +56,8 @@ def main():
         use_disentangled=True, use_fast_weights=True
     )
     model = PPTransformerLM(cfg)
-    model.load_state_dict(torch.load(os.path.join(paths.CHECKPOINT_DIR, 'precision_best.pt'), map_location=device), strict=False)
+    state = normalize_state_dict(torch.load(os.path.join(paths.CHECKPOINT_DIR, 'precision_best.pt'), map_location=device))
+    model.load_state_dict(state, strict=False)
     model.to(device)
     model.eval()
     

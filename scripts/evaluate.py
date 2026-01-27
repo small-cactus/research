@@ -8,15 +8,17 @@ from torch.nn import functional as F
 import argparse
 import numpy as np
 import json
+import inspect
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT)
 
 # Import models
 from src.models.standard_transformer import StandardTransformer, StandardConfig
-from src.models.precision_transformer_internal import PPTransformerLM, PPConfig
+from src.models.precision_transformer_internal import PPTransformerLM as PPTransformerLM_Internal, PPConfig as PPConfig_Internal
 from src.data.generate_data import _arc2_task_generator, ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
 from src.utils import paths
+from src.utils.checkpoints import normalize_state_dict
 
 
 from sklearn.metrics import roc_auc_score
@@ -153,7 +155,7 @@ def _model_next_logits(model, model_type, idx, max_seq_len, force_r):
     if idx.size(1) > max_seq_len:
         idx = idx[:, -max_seq_len:]
     if model_type == "precision":
-        logits, _ = model(idx, return_aux=False, return_full_states=False, force_r_value=force_r)
+        logits, _ = model(idx, return_aux=False, return_full_states=False)
     else:
         logits, _ = model(idx)
     return logits[:, -1, :]
@@ -270,30 +272,65 @@ def evaluate(args):
         return
 
     # Helper to load correct config
-    def get_model(model_type, vocab_size, max_seq_len, n_layers, n_heads, d_model):
+    def get_model(model_type, vocab_size, max_seq_len, n_layers, n_heads, d_model, use_normal_precision):
         if model_type == 'standard':
             config = StandardConfig(
                 vocab_size=vocab_size, max_seq_len=max_seq_len,
-                n_layers=n_layers, n_heads=n_heads, d_model=d_model, dropout=0.0
+                n_layers=n_layers, n_heads=n_heads, d_model=d_model
             )
             return StandardTransformer(config)
         elif model_type == 'precision':
+            if use_normal_precision:
+                from src.models.precision_transformer import PPTransformerLM, PPConfig
+            else:
+                PPTransformerLM, PPConfig = PPTransformerLM_Internal, PPConfig_Internal
             # Enable plasticity if TTT is on (rank 4 default for TTT)
             config = PPConfig(
                 vocab_size=vocab_size, max_seq_len=max_seq_len,
-                n_layers=n_layers, n_heads=n_heads, d_model=d_model, dropout=0.0,
+                n_layers=n_layers, n_heads=n_heads, d_model=d_model,
             )
             return PPTransformerLM(config)
         return None
 
-    model = get_model(args.model_type, args.vocab_size, args.block_size, args.n_layers, args.n_heads, args.d_model)
+    model = get_model(args.model_type, args.vocab_size, args.block_size, args.n_layers, args.n_heads, args.d_model, args.use_normal_precision)
+
+    # Detect precision-model forward capabilities (stateful vs stateless)
+    supports_state_in = False
+    supports_return_state = False
+    supports_force_r = False
+    if args.model_type == 'precision':
+        try:
+            sig = inspect.signature(model.forward)
+            supports_state_in = "state_in" in sig.parameters
+            supports_return_state = "return_state" in sig.parameters
+            supports_force_r = "force_r_value" in sig.parameters
+        except (TypeError, ValueError):
+            pass
+
+    def _detach_state(obj):
+        if torch.is_tensor(obj):
+            return obj.detach()
+        if isinstance(obj, tuple):
+            return tuple(_detach_state(v) for v in obj)
+        if isinstance(obj, list):
+            return [_detach_state(v) for v in obj]
+        if isinstance(obj, dict):
+            return {k: _detach_state(v) for k, v in obj.items()}
+        return obj
+    state = normalize_state_dict(torch.load(ckpt_path, map_location=device))
     try:
-        model.load_state_dict(torch.load(ckpt_path, map_location=device))
+        model.load_state_dict(state)
     except RuntimeError as e:
         print(f"Warning: strict loading failed ({str(e)}). Loading with strict=False.")
-        model.load_state_dict(torch.load(ckpt_path, map_location=device), strict=False)
+        model.load_state_dict(state, strict=False)
 
     model.to(device)
+    if args.compile:
+        if hasattr(torch, "compile"):
+            print("Compiling model with torch.compile (control scan is compiler-disabled).")
+            model = torch.compile(model)
+        else:
+            print("torch.compile not available; running without compilation.")
     model.eval()
     
     if (args.arc_eval or args.dataset == "arc2") and args.block_size < ARC2_MAX_TASK_TOKENS:
@@ -381,6 +418,8 @@ def evaluate(args):
     # Initialize separate plasticity for TTT if enabled
 
 
+    state = None # Initialize state for stateful models
+    
     for i in range(max_steps):
         # Sequential chunks
         start_idx = i * args.block_size
@@ -395,8 +434,23 @@ def evaluate(args):
         # Inference (No Gradients)
         with torch.no_grad():
             if args.model_type == 'precision':
-                logits, aux_out = model(x, return_aux=True, return_full_states=True, force_r_value=args.force_r)
+                forward_kwargs = {"return_aux": True, "return_full_states": True}
+                if supports_state_in:
+                    forward_kwargs["state_in"] = state
+                if supports_force_r and args.force_r is not None:
+                    forward_kwargs["force_r_value"] = args.force_r
+                if supports_return_state:
+                    forward_kwargs["return_state"] = True
+
+                out = model(x, **forward_kwargs)
+                if supports_return_state:
+                    logits, aux_out, state_out = out
+                else:
+                    logits, aux_out = out
+                    state_out = None
+
                 aux = aux_out
+                state = _detach_state(state_out) if state_out is not None else None
             else:
                 logits, _ = model(x)
                 # Compute Entropy for Standard as baseline signal
@@ -579,21 +633,21 @@ def evaluate(args):
         "r_noise_ratio": float(r_noise_ratio)
     }
     
-    print("JSON_START")
-    print(json.dumps(results))
-    print("JSON_END")
+    return results
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--model_type', type=str, required=True, choices=['standard', 'precision'])
-    parser.add_argument('--d_model', type=int, default=64)
+    parser.add_argument('--normal', action='store_true', help="Run the full 'normal' evaluation suite (Standard vs Precision on Val/Shifted/Random).")
+    parser.add_argument('--model_type', type=str, default=None, choices=['standard', 'precision'], help="Model type (required unless --normal).")
+    parser.add_argument('--use_normal_precision', action='store_true', help="Use the full precision_transformer.py implementation (not internal).")
+    parser.add_argument('--d_model', type=int, default=None)
     parser.add_argument('--checkpoint_dir', type=str, default=str(paths.CHECKPOINT_DIR))
     parser.add_argument('--data_dir', type=str, default=str(paths.DATA_DIR))
     parser.add_argument('--data_file', type=str, default='val.bin', help="Filename to evaluate on")
     parser.add_argument('--vocab_size', type=int, default=4096)
     parser.add_argument('--block_size', type=int, default=128)
-    parser.add_argument('--n_layers', type=int, default=4)
-    parser.add_argument('--n_heads', type=int, default=4)
+    parser.add_argument('--n_layers', type=int, default=None)
+    parser.add_argument('--n_heads', type=int, default=None)
     # analysis_mode removed, always on
     
     parser.add_argument('--dataset', type=str, choices=['val', 'test_shifted', 'test_noise', 'test_recursive', 'test_associative', 'arc2'], help="Short name for dataset")
@@ -608,24 +662,125 @@ if __name__ == '__main__':
     parser.add_argument('--arc_max_tasks', type=int, default=100, help="Max ARC tasks to score (0 = all).")
     parser.add_argument('--arc_seed', type=int, default=0, help="Random seed for ARC sampling.")
     parser.add_argument('--arc_eval_from_data', action='store_true', help="Evaluate ARC2 from data file instead of generating new tasks.")
+    parser.add_argument('--compile', action='store_true', help="Use torch.compile for model (precision recommended).")
     
     # === NEW: Relational Learning System ===
     
     args = parser.parse_args()
     
-    # Resolve dataset shortname
-    if args.dataset:
-        dataset_map = {
-            "val": ("val.bin", None),
-            "test_shifted": ("test_shifted.bin", None),
-            "test_noise": ("test_noise.bin", None),
-            "test_recursive": ("test_recursive.bin", None),
-            "test_associative": ("test_associative.bin", None),
-            "arc2": ("val.bin", str(paths.DATA_DIR / "arc2")),
-        }
-        data_file, data_dir = dataset_map[args.dataset]
-        args.data_file = data_file
-        if data_dir is not None:
-            args.data_dir = data_dir
-    
-    evaluate(args)
+    if args.normal:
+        # Suite Mode
+        if args.d_model is None: args.d_model = 256
+        if args.n_layers is None: args.n_layers = 4
+        if args.n_heads is None: args.n_heads = 8
+        if args.block_size is None: args.block_size = 128
+        
+        models = ['standard', 'precision']
+        # (filename, friendly_name, data_dir_override or None)
+        datasets = [
+            ('val', 'val.bin', None, 'Normal'),
+            ('test_shifted', 'test_shifted.bin', None, 'Shifted'),
+            ('test_random_injected', 'test_random_injected.bin', None, 'Random Injected')
+        ]
+        
+        results = []
+        import copy
+        
+        print(f"{'='*60}")
+        print(f"RUNNING NORMAL EVAL SUITE (d_model={args.d_model})")
+        print(f"{'='*60}")
+
+        for model_type in models:
+            for ds_key, ds_file, ds_dir, ds_name in datasets:
+                # Resolve path
+                if ds_dir is None:
+                    # Default: args.data_dir
+                    pass
+                
+                # Create run args
+                run_args = copy.deepcopy(args)
+                run_args.model_type = model_type
+                run_args.dataset = ds_key
+                # Resolving logic handles file/dir setting usually done in a block above evaluate call?
+                # Actually evaluate() does resolve logic inside main? No, it was in main.
+                # We need to replicate the resolve logic or move it into evaluate() or setup run_args correctly.
+                
+                # The resolve logic was:
+                # if args.dataset: ... map to data_file/data_dir
+                # So we just set run_args.dataset = ds_key and let evaluate reuse logic if we move it?
+                # OR we manually set data_file/data_dir here.
+                
+                run_args.data_file = ds_file
+                # data_dir remains default unless overridden
+                
+                # Call evaluate
+                print(f"evaluating {model_type} on {ds_name}...")
+                try:
+                    res = evaluate(run_args)
+                    if res:
+                        res['dataset_name'] = ds_name
+                        results.append(res)
+                except Exception as e:
+                    print(f"Failed: {e}")
+
+        # Print Table
+        print("\n\n" + "="*60)
+        print("FINAL RESULTS TABLE")
+        print("="*60)
+        
+        print(f"{'Model':<12} | {'Dataset':<15} | {'Loss':<8} | {'PPL':<8} | {'Delta':<8} | {'AUC(c)':<8} | {'Rho(z2)':<8} | {'R_Ratio':<8}")
+        print("-" * 100)
+        
+        results.sort(key=lambda x: (x['dataset_name'], x['model_type']))
+        
+        for r in results:
+            auc = f"{r.get('auc_c', 0.0):.4f}" if r.get('auc_c', 0.0) != 0 else "-"
+            rho = f"{r.get('spearman_z2', 0.0):.4f}" if r.get('spearman_z2', 0.0) != 0 else "-"
+            r_rat = f"{r.get('r_noise_ratio', 0.0):.4f}" if r.get('r_noise_ratio', -1.0) != -1.0 else "-"
+            
+            print(f"{r['model_type']:<12} | {r['dataset_name']:<15} | {r['loss']:.4f}   | {r['perplexity']:.1f}    | {r['adaptation_delta']:.4f}   | {auc:<8} | {rho:<8} | {r_rat:<8}")
+
+        print("-" * 100)
+
+    else:
+        # Single Mode
+        if args.model_type is None:
+            parser.error("--model_type is required unless --normal is specified.")
+        
+        # Original resolve logic (it was outside evaluate, so we must keep it here for single run)
+        if args.dataset:
+            dataset_map = {
+                "val": ("val.bin", None),
+                "test_shifted": ("test_shifted.bin", None),
+                "test_noise": ("test_noise.bin", None),
+                "test_recursive": ("test_recursive.bin", None),
+                "test_associative": ("test_associative.bin", None),
+                "arc2": ("val.bin", str(paths.DATA_DIR / "arc2")),
+            }
+            if args.dataset in dataset_map:
+                data_file, data_dir = dataset_map[args.dataset]
+                args.data_file = data_file
+                if data_dir is not None:
+                    args.data_dir = data_dir
+
+        if args.model_type == 'standard':
+            if args.d_model is None:
+                args.d_model = StandardConfig.d_model
+            if args.n_layers is None:
+                args.n_layers = StandardConfig.n_layers
+            if args.n_heads is None:
+                args.n_heads = StandardConfig.n_heads
+        elif args.model_type == 'precision':
+            if args.d_model is None:
+                args.d_model = PPConfig.d_model
+            if args.n_layers is None:
+                args.n_layers = PPConfig.n_layers
+            if args.n_heads is None:
+                args.n_heads = PPConfig.n_heads
+
+        res = evaluate(args)
+        
+        # Original JSON Output
+        print("JSON_START")
+        print(json.dumps(res))
+        print("JSON_END")

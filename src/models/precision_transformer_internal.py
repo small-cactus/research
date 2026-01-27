@@ -1,7 +1,33 @@
 # precision_transformer_internal.py
-# Simplified predictive-processing Transformer LM focusing on internal surprise/error signals.
-# Removed: disentangled embeddings, fast weights, structural surprise, encoder-decoder, RoPE,
-# anchored surprise gate, and incremental decoding path.
+# Predictive-processing causal Transformer LM with deterministic expected vs unexpected uncertainty.
+# No k-sampling, no ensembles.
+#
+# Changes vs vanilla Transformer:
+# - Per-layer, per-sublayer, per-sequence control states that evolve causally over t:
+#   - R(t): expected noise baseline (aleatoric proxy), slow, log-space update with lag
+#   - P(t): belief uncertainty (epistemic proxy), updated via process noise Q(t)
+#   - M(t): persistence trace of normalized surprise z2(t)
+#   - V(t): volatility trace of normalized surprise z2(t)
+#   - E(t): eligibility trace (involvement) used to gate R updates
+# - Each sublayer produces:
+#   - evidence update u(t)
+#   - predicted update u_hat(t)
+#   - prediction error eps(t) = u(t) - u_hat(t)
+#   - error energy e(t) = mean(eps(t)^2)
+# - Normalized surprise uses lagged R:
+#   - z2(t) = e(t) / R(t-1)
+# - Unexpected uncertainty uses persistence + volatility:
+#   - c(t) = sigmoid(alpha*(M(t)-beta) + gamma*(V(t)-v0))
+# - Process noise, gain, and fusion:
+#   - Q(t) = Q0 + Q1*c(t)
+#   - P_prior(t) = P(t-1) + Q(t)
+#   - K(t) = P_prior(t) / (P_prior(t) + R(t-1))
+#   - u_fused(t) = u_hat(t) + K(t)*(u(t) - u_hat(t))
+# - Anti-optimizer-hacking:
+#   - Gate computations use detached statistics when detach_gates=True
+#   - Anchored sensory surprise delta(t) is computed from a tied linear head on the current state:
+#     delta(t) = -log p_t(x_{t+1})
+#   - Plasticity gate G(t) = sigmoid(k_g*(delta(t) - EMA(delta)(t)))
 
 from __future__ import annotations
 
@@ -12,6 +38,8 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
 
 
 @dataclass
@@ -31,8 +59,8 @@ class PPConfig:
     V0: float = 0.0          # volatility trace
     E0: float = 0.0          # eligibility trace
 
-    # Expected-noise update (log-space)
-    eta_R: float = 0.01
+    # Expected-noise update (log-space), with eligibility and plasticity gating
+    eta_R: float = 0.02
 
     # Eligibility trace EMA
     lam_E: float = 0.05
@@ -42,6 +70,10 @@ class PPConfig:
 
     # Volatility trace EMA
     lam_V: float = 0.05
+
+    # Anchored surprise EMA and gate scaling
+    lam_delta: float = 0.05
+    k_g: float = 0.5
 
     # Change-point detector (unexpected uncertainty)
     alpha: float = 4.0
@@ -57,126 +89,37 @@ class PPConfig:
     min_var: float = 1e-6
     max_log_var: float = 8.0
 
-    # Detach control statistics from gradients
-    detach_gates: bool = True
+    # Anti-optimizer-hacking
+    detach_gates: bool = False
 
-
-@torch.jit.script
 def _clamp_log(x: torch.Tensor, min_log: float, max_log: float) -> torch.Tensor:
     x = torch.clamp(x, min=1e-12)
     lx = torch.log(x)
     return torch.clamp(lx, min=min_log, max=max_log)
 
-
-@torch.jit.script
 def _sigmoid(x: torch.Tensor) -> torch.Tensor:
     return torch.sigmoid(x)
 
 
+def _causal_ema_scan(x: torch.Tensor, lam: float, x0: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """
+    Causal EMA over sequence dimension.
+    x: [B, T, 1]
+    lam in [0,1]
+    x0: [B, 1, 1] initial state (optional, default zeros)
+    returns: [B, T, 1]
+    """
+    B, T, _ = x.shape
+    y = torch.zeros_like(x)
+    prev = torch.zeros((B, 1, 1), device=x.device, dtype=x.dtype) if x0 is None else x0
+    for t in range(T):
+        prev = (1.0 - lam) * prev + lam * x[:, t:t+1, :]
+        y[:, t:t+1, :] = prev
+    return y
+
+
 @torch.jit.script
-def _control_scan_jit(
-    e_seq: torch.Tensor,
-    phi_seq: torch.Tensor,
-    G_seq: torch.Tensor,
-    init_R: torch.Tensor,
-    init_P: torch.Tensor,
-    init_M: torch.Tensor,
-    init_V: torch.Tensor,
-    init_E: torch.Tensor,
-    # Config scalars
-    lam_E: float,
-    lam_M: float,
-    lam_V: float,
-    eta_R: float,
-    alpha: float,
-    beta: float,
-    gamma: float,
-    v0: float,
-    Q0: float,
-    Q1: float,
-    min_var: float,
-    max_log_var: float
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Implements the per-time-step math (lagged R, persistence M, volatility V, eligibility E, change-point c, gain K).
-    Returns sequences:
-    - K_seq, z2_seq, c_seq, R_minus_seq, R_plus_seq, P_seq, M_seq, V_seq, E_seq
-    Each is [B,T,1].
-    """
-    B, T, _ = e_seq.shape
-
-    # Pre-allocate outputs
-    K_seq = torch.empty_like(e_seq)
-    z2_seq = torch.empty_like(e_seq)
-    c_seq = torch.empty_like(e_seq)
-    Rm_seq = torch.empty_like(e_seq)
-    Rp_seq = torch.empty_like(e_seq)
-    P_seq = torch.empty_like(e_seq)
-    M_seq = torch.empty_like(e_seq)
-    V_seq = torch.empty_like(e_seq)
-    E_seq = torch.empty_like(e_seq)
-
-    logR = _clamp_log(init_R, -max_log_var, max_log_var)
-    P = torch.clamp(init_P, min=min_var)
-    M = init_M
-    V = torch.clamp(init_V, min=0.0)
-    E = torch.clamp(init_E, min=0.0)
-
-    for t in range(T):
-        # Lagged expected noise baseline
-        R_minus = torch.exp(torch.clamp(logR, -max_log_var, max_log_var))
-        R_minus = torch.clamp(R_minus, min=min_var)
-
-        e_t = e_seq[:, t:t+1, :]
-        phi_t = phi_seq[:, t:t+1, :]
-        G_t = G_seq[:, t:t+1, :]
-
-        # Normalized surprise using lagged baseline
-        z2 = e_t / R_minus
-
-        # Eligibility update
-        E = (1.0 - lam_E) * E + lam_E * phi_t
-
-        # Persistence and volatility updates
-        M = (1.0 - lam_M) * M + lam_M * z2
-        V = (1.0 - lam_V) * V + lam_V * (z2 - 1.0) * (z2 - 1.0)
-        V = torch.clamp(V, min=0.0)
-
-        # Unexpected uncertainty
-        c = _sigmoid(alpha * (M - beta) + gamma * (V - v0))
-
-        # Process noise and belief uncertainty - scaled by R
-        Q = (Q0 + Q1 * c) * R_minus
-        P_prior = torch.clamp(P + Q, min=min_var)
-
-        # Gain from belief uncertainty and expected noise (lagged)
-        K = P_prior / torch.clamp(P_prior + R_minus, min=min_var)
-
-        # Expected noise update in log-space, gated by eligibility
-        update_term = E * G_t * (z2 - 1.0)
-        update_term = torch.clamp(update_term, -5.0, 5.0)
-        logR = logR + eta_R * update_term
-        logR = torch.clamp(logR, -max_log_var, max_log_var)
-        R_plus = torch.exp(logR)
-        R_plus = torch.clamp(R_plus, min=min_var)
-
-        # Belief uncertainty posterior
-        P = torch.clamp((1.0 - K) * P_prior, min=min_var)
-
-        K_seq[:, t:t+1, :] = K
-        z2_seq[:, t:t+1, :] = z2
-        c_seq[:, t:t+1, :] = c
-        Rm_seq[:, t:t+1, :] = R_minus
-        Rp_seq[:, t:t+1, :] = R_plus
-        P_seq[:, t:t+1, :] = P
-        M_seq[:, t:t+1, :] = M
-        V_seq[:, t:t+1, :] = V
-        E_seq[:, t:t+1, :] = E
-
-    return K_seq, z2_seq, c_seq, Rm_seq, Rp_seq, P_seq, M_seq, V_seq, E_seq
-
-
-def _control_scan_py(
+def _control_scan(
     e_seq: torch.Tensor,
     phi_seq: torch.Tensor,
     G_seq: torch.Tensor,
@@ -216,47 +159,52 @@ def _control_scan_py(
     V = torch.clamp(init_V, min=0.0)
     E = torch.clamp(init_E, min=0.0)
 
-    for t in range(T):
-        R_minus = torch.exp(torch.clamp(logR, -max_log_var, max_log_var))
-        R_minus = torch.clamp(R_minus, min=min_var, max=1e6)
+    t = 0
+    while t < T:
+        iter_end = t + 4
+        if iter_end > T:
+            iter_end = T
 
-        e_t = e_seq[:, t:t+1, :]
-        phi_t = phi_seq[:, t:t+1, :]
-        G_t = G_seq[:, t:t+1, :]
+        while t < iter_end:
+            R_minus = torch.exp(logR)
+            R_minus = torch.clamp(R_minus, min=min_var)
 
-        z2 = torch.clamp(e_t / R_minus, max=1e6)
+            e_t = e_seq[:, t:t+1, :]
+            phi_t = phi_seq[:, t:t+1, :]
+            G_t = G_seq[:, t:t+1, :]
 
-        E = (1.0 - lam_E) * E + lam_E * phi_t
-        M = (1.0 - lam_M) * M + lam_M * z2
-        V = (1.0 - lam_V) * V + lam_V * (z2 - 1.0) * (z2 - 1.0)
-        V = torch.clamp(V, min=0.0, max=1e6)
+            z2 = e_t / R_minus
 
-        c = _sigmoid(alpha * (M - beta) + gamma * (V - v0))
-        Q = (Q0 + Q1 * c) * R_minus
-        P_prior = torch.clamp(P + Q, min=min_var, max=1e6)
+            E = (1.0 - lam_E) * E + lam_E * phi_t
+            M = (1.0 - lam_M) * M + lam_M * z2
+            diff = z2 - 1.0
+            V = (1.0 - lam_V) * V + lam_V * (diff * diff)
+            V = torch.clamp(V, min=0.0)
 
-        K = P_prior / torch.clamp(P_prior + R_minus, min=min_var)
+            c = _sigmoid(alpha * (M - beta) + gamma * (V - v0))
 
-        update_term = E * G_t * (z2 - 1.0)
-        update_term = torch.clamp(update_term, -5.0, 5.0)
+            Q = Q0 + Q1 * c
+            P_prior = P + Q
+            denom = P_prior + R_minus
+            K = P_prior / torch.clamp(denom, min=min_var)
 
-        logR = logR + eta_R * update_term
-        logR = torch.clamp(logR, -max_log_var, max_log_var)
+            update = E * G_t * diff
+            logR = torch.clamp(logR + eta_R * update, -max_log_var, max_log_var)
+            R_plus = torch.exp(logR)
 
-        R_plus = torch.exp(logR)
-        R_plus = torch.clamp(R_plus, min=min_var, max=1e6)
+            P = torch.clamp((1.0 - K) * P_prior, min=min_var)
 
-        P = torch.clamp((1.0 - K) * P_prior, min=min_var, max=1e6)
+            K_seq[:, t:t+1, :] = K
+            z2_seq[:, t:t+1, :] = z2
+            c_seq[:, t:t+1, :] = c
+            Rm_seq[:, t:t+1, :] = R_minus
+            Rp_seq[:, t:t+1, :] = R_plus
+            P_seq[:, t:t+1, :] = P
+            M_seq[:, t:t+1, :] = M
+            V_seq[:, t:t+1, :] = V
+            E_seq[:, t:t+1, :] = E
 
-        K_seq[:, t:t+1, :] = K
-        z2_seq[:, t:t+1, :] = z2
-        c_seq[:, t:t+1, :] = c
-        Rm_seq[:, t:t+1, :] = R_minus
-        Rp_seq[:, t:t+1, :] = R_plus
-        P_seq[:, t:t+1, :] = P
-        M_seq[:, t:t+1, :] = M
-        V_seq[:, t:t+1, :] = V
-        E_seq[:, t:t+1, :] = E
+            t += 1
 
     return K_seq, z2_seq, c_seq, Rm_seq, Rp_seq, P_seq, M_seq, V_seq, E_seq
 
@@ -270,7 +218,11 @@ class CausalSelfAttention(nn.Module):
 
         self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
         self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.attn_drop = nn.Dropout(cfg.dropout)
         self.resid_drop = nn.Dropout(cfg.dropout)
+
+        mask = torch.tril(torch.ones(cfg.max_seq_len, cfg.max_seq_len)).view(1, 1, cfg.max_seq_len, cfg.max_seq_len)
+        self.register_buffer("causal_mask", mask, persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, D = x.shape
@@ -279,16 +231,19 @@ class CausalSelfAttention(nn.Module):
         qkv = self.qkv(x)
         q, k, v = qkv.split(D, dim=-1)
 
+        # Reshape: [B, H, T, d_head]
         q = q.view(B, T, H, self.d_head).transpose(1, 2)
         k = k.view(B, T, H, self.d_head).transpose(1, 2)
         v = v.view(B, T, H, self.d_head).transpose(1, 2)
 
-        out = F.scaled_dot_product_attention(
-            q, k, v,
-            dropout_p=self.cfg.dropout if self.training else 0.0,
-            is_causal=True
-        )
+        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        mask = self.causal_mask[:, :, :T, :T]
+        scores = scores.masked_fill(mask == 0, float("-inf"))
 
+        attn = F.softmax(scores, dim=-1)
+        attn = self.attn_drop(attn)
+
+        out = attn @ v
         out = out.transpose(1, 2).contiguous().view(B, T, D)
         out = self.resid_drop(self.proj(out))
         return out
@@ -297,6 +252,7 @@ class CausalSelfAttention(nn.Module):
 class MLP(nn.Module):
     def __init__(self, cfg: PPConfig):
         super().__init__()
+        self.cfg = cfg
         self.fc1 = nn.Linear(cfg.d_model, cfg.d_ff)
         self.fc2 = nn.Linear(cfg.d_ff, cfg.d_model)
         self.drop = nn.Dropout(cfg.dropout)
@@ -324,6 +280,8 @@ class PPBlock(nn.Module):
         self.pred_attn = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.pred_mlp = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
 
+
+
     def _gated_fuse(
         self,
         s: torch.Tensor,        # [B,T,D]
@@ -331,9 +289,7 @@ class PPBlock(nn.Module):
         u_hat: torch.Tensor,    # [B,T,D]
         G_seq: torch.Tensor,    # [B,T,1]
         init_states: Dict[str, torch.Tensor],  # keys: R,P,M,V,E each [B,1,1]
-        force_r_value: Optional[float] = None,
-        use_jit: bool = True
-    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         eps = u - u_hat
         e = (eps * eps).mean(dim=-1, keepdim=True)            # [B,T,1]
         phi = (u * u).mean(dim=-1, keepdim=True)              # [B,T,1]
@@ -345,19 +301,11 @@ class PPBlock(nn.Module):
         else:
             e_g, phi_g, G_g = e, phi, G_seq
 
-        current_init_R = init_states["R"]
-        current_eta_R = self.cfg.eta_R
-
-        if force_r_value is not None:
-            current_init_R = torch.full_like(current_init_R, float(force_r_value))
-            current_eta_R = 0.0
-
-        scan_fn = _control_scan_jit if use_jit else _control_scan_py
-        K_seq, z2_seq, c_seq, Rm_seq, Rp_seq, P_seq, M_seq, V_seq, E_seq = scan_fn(
+        K_seq, z2_seq, c_seq, Rm_seq, Rp_seq, P_seq, M_seq, V_seq, E_seq = _control_scan(
             e_seq=e_g,
             phi_seq=phi_g,
             G_seq=G_g,
-            init_R=current_init_R,
+            init_R=init_states["R"],
             init_P=init_states["P"],
             init_M=init_states["M"],
             init_V=init_states["V"],
@@ -365,7 +313,7 @@ class PPBlock(nn.Module):
             lam_E=self.cfg.lam_E,
             lam_M=self.cfg.lam_M,
             lam_V=self.cfg.lam_V,
-            eta_R=current_eta_R,
+            eta_R=self.cfg.eta_R,
             alpha=self.cfg.alpha,
             beta=self.cfg.beta,
             gamma=self.cfg.gamma,
@@ -373,7 +321,7 @@ class PPBlock(nn.Module):
             Q0=self.cfg.Q0,
             Q1=self.cfg.Q1,
             min_var=self.cfg.min_var,
-            max_log_var=self.cfg.max_log_var
+            max_log_var=self.cfg.max_log_var,
         )
 
         K_apply = K_seq.detach() if self.cfg.detach_gates else K_seq
@@ -408,24 +356,14 @@ class PPBlock(nn.Module):
             "E": E_seq.detach(),
         }
 
-        state_out = {
-            "R": Rp_seq[:, -1:, :].detach(),
-            "P": P_seq[:, -1:, :].detach(),
-            "M": M_seq[:, -1:, :].detach(),
-            "V": V_seq[:, -1:, :].detach(),
-            "E": E_seq[:, -1:, :].detach(),
-        }
-
-        return s_new, aux, aux_full, state_out
+        return s_new, aux, aux_full
 
     def forward(
         self,
         s: torch.Tensor,                 # [B,T,D]
         G_seq: torch.Tensor,             # [B,T,1]
-        return_full_states: bool = False,
-        force_r_value: Optional[float] = None,
-        state_in: Optional[Dict[str, Dict[str, torch.Tensor]]] = None,
-    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, Dict[str, torch.Tensor]]]:
+        return_full_states: bool = False
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         B, T, _ = s.shape
         device = s.device
         dtype = s.dtype
@@ -444,18 +382,13 @@ class PPBlock(nn.Module):
             "V": torch.full((B, 1, 1), float(self.cfg.V0), device=device, dtype=dtype),
             "E": torch.full((B, 1, 1), float(self.cfg.E0), device=device, dtype=dtype),
         }
-        if state_in is not None and "attn" in state_in:
-            init_attn = state_in["attn"]
 
-        s, aux, aux_full, attn_state_out = self._gated_fuse(
-            s, u, u_hat, G_seq, init_attn, force_r_value=force_r_value, use_jit=True
-        )
-
+        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_attn)
         aux_all.update({f"attn_{k}": v for k, v in aux.items()})
         if return_full_states:
             for k, v in aux_full.items():
                 aux_all[f"attn_{k}"] = v
-
+        
         # MLP sublayer
         x = self.ln2(s)
         u = self.mlp(x)
@@ -468,26 +401,20 @@ class PPBlock(nn.Module):
             "V": torch.full((B, 1, 1), float(self.cfg.V0), device=device, dtype=dtype),
             "E": torch.full((B, 1, 1), float(self.cfg.E0), device=device, dtype=dtype),
         }
-        if state_in is not None and "mlp" in state_in:
-            init_mlp = state_in["mlp"]
 
-        s, aux, aux_full, mlp_state_out = self._gated_fuse(
-            s, u, u_hat, G_seq, init_mlp, force_r_value=force_r_value, use_jit=True
-        )
+        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_mlp)
         aux_all.update({f"mlp_{k}": v for k, v in aux.items()})
         if return_full_states:
             for k, v in aux_full.items():
                 aux_all[f"mlp_{k}"] = v
 
-        state_out = {"attn": attn_state_out, "mlp": mlp_state_out}
-        return s, aux_all, state_out
+        return s, aux_all
 
 
 class PPTransformerLM(nn.Module):
     def __init__(self, cfg: PPConfig):
         super().__init__()
         self.cfg = cfg
-
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.pos_emb = nn.Embedding(cfg.max_seq_len, cfg.d_model)
         self.drop = nn.Dropout(cfg.dropout)
@@ -495,8 +422,12 @@ class PPTransformerLM(nn.Module):
         self.blocks = nn.ModuleList([PPBlock(cfg) for _ in range(cfg.n_layers)])
         self.ln_f = nn.LayerNorm(cfg.d_model)
 
+        # lm_head tied to tok_emb
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.lm_head.weight = self.tok_emb.weight
+
+        # gating normalization for anchored surprise head (uses tied weights)
+        self.gate_ln = nn.LayerNorm(cfg.d_model)
 
         self.apply(self._init_weights)
 
@@ -511,14 +442,46 @@ class PPTransformerLM(nn.Module):
             torch.nn.init.zeros_(module.bias)
             torch.nn.init.ones_(module.weight)
 
+    def _anchored_gate_G(self, s: torch.Tensor, idx: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Computes anchored surprise delta(t) from a tied linear head on current state s.
+        delta(t) = -log p_t(x_{t+1})
+        G(t) = sigmoid(k_g*(delta(t) - EMA(delta)(t)))
+        Returns:
+        - G_seq: [B,T,1]
+        - delta_seq: [B,T,1]
+        """
+        B, T, _ = s.shape
+        s_g = self.gate_ln(s)
+
+        # tied head without extra params
+        gate_logits = F.linear(s_g, self.tok_emb.weight)  # [B,T,V]
+        logp = F.log_softmax(gate_logits, dim=-1)          # [B,T,V]
+
+        # delta for positions 0..T-2 uses target idx[:,t+1]
+        tgt = idx[:, 1:]                                   # [B,T-1]
+        logp_next = logp[:, :-1, :].gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1)  # [B,T-1]
+        delta = -logp_next.unsqueeze(-1)                   # [B,T-1,1]
+
+        delta_seq = torch.zeros((B, T, 1), device=s.device, dtype=s.dtype)
+        # Fix label leakage: shift delta so at step t we see surprise of x_t (computed from t-1)
+        # delta was [surprise(x_1), ..., surprise(x_T)]
+        # We assign it to [1, ..., T]
+        delta_seq[:, 1:, :] = delta
+
+        bar = _causal_ema_scan(delta_seq, self.cfg.lam_delta)
+        g = delta_seq - bar
+        G_seq = torch.sigmoid(self.cfg.k_g * g)
+
+        if self.cfg.detach_gates:
+            return G_seq.detach(), delta_seq.detach()
+        return G_seq, delta_seq
+
     def forward(
         self,
         idx: torch.Tensor,
         return_aux: bool = False,
-        return_full_states: bool = False,
-        force_r_value: Optional[float] = None,
-        state_in: Optional[Tuple[Dict[str, Dict[str, torch.Tensor]], ...]] = None,
-        return_state: bool = False,
+        return_full_states: bool = False
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         B, T = idx.shape
         if T > self.cfg.max_seq_len:
@@ -529,33 +492,26 @@ class PPTransformerLM(nn.Module):
         s = self.drop(s)
 
         aux_out: Dict[str, torch.Tensor] = {}
-        state_out_all = []
 
-        # Constant gate (no anchored surprise gate)
-        G_seq = torch.ones((B, T, 1), device=idx.device, dtype=s.dtype)
-
+        state_out = []
         for li, blk in enumerate(self.blocks):
-            layer_state_in = state_in[li] if state_in is not None else None
-            s, aux, layer_state_out = blk(
-                s,
-                G_seq,
-                return_full_states=return_full_states,
-                force_r_value=force_r_value,
-                state_in=layer_state_in,
-            )
-
-            if return_state:
-                state_out_all.append(layer_state_out)
+            # Anchored gate computed from current state (multi-timescale, low-latency channel)
+            G_seq, delta_seq = self._anchored_gate_G(s, idx)
+            
+            s, aux = blk(s, G_seq, return_full_states=return_full_states)
 
             if return_aux:
-                aux_out[f"layer{li}_attn_z2_mean"] = aux.get("attn_z2_mean", 0.0)
-                aux_out[f"layer{li}_attn_K_mean"] = aux.get("attn_K_mean", 0.0)
-                aux_out[f"layer{li}_attn_c_mean"] = aux.get("attn_c_mean", 0.0)
-                aux_out[f"layer{li}_mlp_z2_mean"] = aux.get("mlp_z2_mean", 0.0)
-                aux_out[f"layer{li}_mlp_K_mean"] = aux.get("mlp_K_mean", 0.0)
-                aux_out[f"layer{li}_mlp_c_mean"] = aux.get("mlp_c_mean", 0.0)
+                aux_out[f"layer{li}_delta_mean"] = delta_seq.mean().detach()
+                aux_out[f"layer{li}_attn_z2_mean"] = aux["attn_z2_mean"]
+                aux_out[f"layer{li}_attn_K_mean"] = aux["attn_K_mean"]
+                aux_out[f"layer{li}_attn_c_mean"] = aux["attn_c_mean"]
+                aux_out[f"layer{li}_mlp_z2_mean"] = aux["mlp_z2_mean"]
+                aux_out[f"layer{li}_mlp_K_mean"] = aux["mlp_K_mean"]
+                aux_out[f"layer{li}_mlp_c_mean"] = aux["mlp_c_mean"]
 
             if return_full_states and return_aux:
+                # store full sequences for downstream metrics (AUC, Spearman, ratios)
+                aux_out[f"layer{li}_delta"] = delta_seq.detach()
                 for k, v in aux.items():
                     if k.startswith("attn_") or k.startswith("mlp_"):
                         if isinstance(v, torch.Tensor) and v.dim() == 3:
@@ -564,15 +520,14 @@ class PPTransformerLM(nn.Module):
         s = self.ln_f(s)
         logits = self.lm_head(s)
 
-        if return_state:
-            return logits, aux_out, tuple(state_out_all)
         return logits, aux_out
 
 
 def _demo():
     torch.manual_seed(0)
-    T_TEST = 256
-
+    # INCREASE T TO SEE REAL SPEEDUP
+    T_TEST = 1024 
+    
     cfg = PPConfig(
         vocab_size=32000,
         max_seq_len=T_TEST,
@@ -580,31 +535,38 @@ def _demo():
         n_heads=8,
         n_layers=4,
         d_ff=1024,
-        dropout=0.0,
+        dropout=0.0, # disable dropout for benchmarking
         detach_gates=True,
     )
-
+    
+    # Check for CUDA availability for accurate timing
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Running on {device}")
-
+    
     m = PPTransformerLM(cfg).to(device)
+    
+    # OPTIONAL: Use torch.compile for the final 1.2x-1.5x boost
+    # m = torch.compile(m) 
+
     x = torch.randint(0, cfg.vocab_size, (2, T_TEST), device=device)
-
+    
     # Warmup
-    for _ in range(3):
-        _ = m(x)
-
-    import time
-    if device == "cuda":
-        torch.cuda.synchronize()
-    start = time.time()
+    print("Warming up...")
     for _ in range(5):
         _ = m(x)
-    if device == "cuda":
-        torch.cuda.synchronize()
-    end = time.time()
 
-    print(f"Avg time per batch (T={T_TEST}): {(end - start)/5:.4f}s")
+    # Timing
+    import time
+    torch.cuda.synchronize() if device == "cuda" else None
+    start = time.time()
+    
+    for _ in range(10):
+        logits, aux = m(x, return_aux=False)
+        
+    torch.cuda.synchronize() if device == "cuda" else None
+    end = time.time()
+    
+    print(f"Avg time per batch (T={T_TEST}): {(end - start)/10:.4f}s")
 
 
 if __name__ == "__main__":

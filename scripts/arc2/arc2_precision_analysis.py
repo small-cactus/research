@@ -27,6 +27,7 @@ from src.data.generate_data import (
     _arc2_serialize_task,
 )
 from src.utils import paths
+from src.utils.checkpoints import normalize_state_dict
 import random
 
 
@@ -1284,7 +1285,7 @@ def build_model(args, device):
         model = PPTransformerLM(cfg)
 
     ckpt_path = os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt")
-    state = torch.load(ckpt_path, map_location=device)
+    state = normalize_state_dict(torch.load(ckpt_path, map_location=device))
     try:
         model.load_state_dict(state)
     except RuntimeError:
