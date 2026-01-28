@@ -582,6 +582,18 @@ def evaluate(args):
         if run_args.pp_delta_e_mode is not None: cfg.delta_e_mode = run_args.pp_delta_e_mode
         if run_args.pp_delta_e_scale is not None: cfg.delta_e_scale = run_args.pp_delta_e_scale
 
+    def _apply_pp_gate_overrides(cfg, run_args):
+        if hasattr(cfg, "nll_lam") and run_args.pp_nll_lam is not None:
+            cfg.nll_lam = run_args.pp_nll_lam
+        if hasattr(cfg, "nll_k_g") and run_args.pp_nll_k_g is not None:
+            cfg.nll_k_g = run_args.pp_nll_k_g
+        if hasattr(cfg, "nll_delta_e_scale") and run_args.pp_nll_delta_e_scale is not None:
+            cfg.nll_delta_e_scale = run_args.pp_nll_delta_e_scale
+        if hasattr(cfg, "w_internal") and run_args.pp_hybrid_w_internal is not None:
+            cfg.w_internal = run_args.pp_hybrid_w_internal
+        if hasattr(cfg, "w_token") and run_args.pp_hybrid_w_token is not None:
+            cfg.w_token = run_args.pp_hybrid_w_token
+
     # Helper to load correct config
     def get_model(model_type, vocab_size, max_seq_len, n_layers, n_heads, d_model, use_normal_precision, run_args):
         if model_type == 'standard':
@@ -614,6 +626,8 @@ def evaluate(args):
                 vocab_size=vocab_size, max_seq_len=max_seq_len,
                 n_layers=n_layers, n_heads=n_heads, d_model=d_model,
             )
+            _apply_pp_overrides(config, run_args)
+            _apply_pp_gate_overrides(config, run_args)
             return PPTransformerLMTokenGate(config)
         elif model_type == 'precision_hybrid':
             from src.models.precision_transformer_hybrid_gate import PPTransformerLMHybridGate, PPHybridGateConfig
@@ -621,6 +635,8 @@ def evaluate(args):
                 vocab_size=vocab_size, max_seq_len=max_seq_len,
                 n_layers=n_layers, n_heads=n_heads, d_model=d_model,
             )
+            _apply_pp_overrides(config, run_args)
+            _apply_pp_gate_overrides(config, run_args)
             return PPTransformerLMHybridGate(config)
         return None
 
@@ -1186,6 +1202,11 @@ if __name__ == '__main__':
     parser.add_argument('--pp_use_delta_e', action='store_true', help="Use token surprise (delta) as error energy for control.")
     parser.add_argument('--pp_delta_e_mode', type=str, default=None, choices=['raw', 'abs_diff', 'sq_diff', 'entropy', 'nll_diff'])
     parser.add_argument('--pp_delta_e_scale', type=float, default=None)
+    parser.add_argument('--pp_nll_lam', type=float, default=None, help="Token-gate EMA rate for precision_token/precision_hybrid.")
+    parser.add_argument('--pp_nll_k_g', type=float, default=None, help="Token-gate slope for precision_token/precision_hybrid.")
+    parser.add_argument('--pp_nll_delta_e_scale', type=float, default=None, help="Token-gate delta-e scale for precision_token/precision_hybrid.")
+    parser.add_argument('--pp_hybrid_w_internal', type=float, default=None, help="Hybrid gate weight for internal error.")
+    parser.add_argument('--pp_hybrid_w_token', type=float, default=None, help="Hybrid gate weight for token error.")
     
     # === NEW: Relational Learning System ===
     

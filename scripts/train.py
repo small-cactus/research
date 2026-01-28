@@ -822,6 +822,18 @@ def train(args):
     # Config
     vocab_size = args.vocab_size
     block_size = args.block_size
+
+    def _apply_pp_gate_overrides(cfg, run_args):
+        if hasattr(cfg, "nll_lam") and run_args.pp_nll_lam is not None:
+            cfg.nll_lam = run_args.pp_nll_lam
+        if hasattr(cfg, "nll_k_g") and run_args.pp_nll_k_g is not None:
+            cfg.nll_k_g = run_args.pp_nll_k_g
+        if hasattr(cfg, "nll_delta_e_scale") and run_args.pp_nll_delta_e_scale is not None:
+            cfg.nll_delta_e_scale = run_args.pp_nll_delta_e_scale
+        if hasattr(cfg, "w_internal") and run_args.pp_hybrid_w_internal is not None:
+            cfg.w_internal = run_args.pp_hybrid_w_internal
+        if hasattr(cfg, "w_token") and run_args.pp_hybrid_w_token is not None:
+            cfg.w_token = run_args.pp_hybrid_w_token
     
     if args.model_type == 'standard':
         config = StandardConfig(
@@ -850,12 +862,14 @@ def train(args):
             vocab_size=vocab_size, max_seq_len=block_size,
             n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
         )
+        _apply_pp_gate_overrides(config, args)
         model = PPTransformerLMTokenGate(config)
     elif args.model_type == 'precision_hybrid':
         config = PPHybridGateConfig(
             vocab_size=vocab_size, max_seq_len=block_size,
             n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
         )
+        _apply_pp_gate_overrides(config, args)
         model = PPTransformerLMHybridGate(config)
     else:
         raise ValueError("Unknown model type")
@@ -1135,6 +1149,11 @@ if __name__ == '__main__':
     parser.add_argument('--surprise_calib_max_tokens', type=int, default=2048, help="Max tokens for calibration loss (subsample if larger).")
     parser.add_argument('--bf16', action='store_true', help="Use BF16 mixed precision on CUDA.")
     parser.add_argument('--compile', action='store_true', help="Use torch.compile for model (precision recommended).")
+    parser.add_argument('--pp_nll_lam', type=float, default=None, help="Token-gate EMA rate for precision_token/precision_hybrid.")
+    parser.add_argument('--pp_nll_k_g', type=float, default=None, help="Token-gate slope for precision_token/precision_hybrid.")
+    parser.add_argument('--pp_nll_delta_e_scale', type=float, default=None, help="Token-gate delta-e scale for precision_token/precision_hybrid.")
+    parser.add_argument('--pp_hybrid_w_internal', type=float, default=None, help="Hybrid gate weight for internal error.")
+    parser.add_argument('--pp_hybrid_w_token', type=float, default=None, help="Hybrid gate weight for token error.")
     
     # === NEW: Relational Learning System ===
     
