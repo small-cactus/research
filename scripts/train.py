@@ -10,6 +10,7 @@ import numpy as np
 import random
 import torch
 import torch.nn as nn
+import json
 from torch.nn import functional as F
 from sklearn.metrics import roc_auc_score
 from torch.cuda.amp import autocast
@@ -22,6 +23,8 @@ sys.path.insert(0, ROOT)
 from src.models.standard_transformer import StandardTransformer, StandardConfig
 from src.models.standard_transformer_plus import StandardPlusTransformer, StandardPlusConfig
 from src.models.precision_transformer_internal import PPTransformerLM as PPTransformerLM_Internal, PPConfig as PPConfig_Internal
+from src.models.precision_transformer_token_gate import PPTransformerLMTokenGate, PPTokenGateConfig
+from src.models.precision_transformer_hybrid_gate import PPTransformerLMHybridGate, PPHybridGateConfig
 from src.data.generate_data import ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
 from src.utils import paths
 from src.utils.checkpoints import unwrap_model
@@ -32,6 +35,7 @@ def _arc2_special_tokens(vocab_size):
         raise ValueError("vocab_size too small for arc2 encoding (need >= 17)")
     base = vocab_size - 1
     return {name: base - i for i, name in enumerate(names)}
+
 
 def _arc2_loss_mask(seq, special, max_grid):
     mask = np.zeros(len(seq), dtype=np.float32)
@@ -774,7 +778,7 @@ def estimate_loss(model, eval_iters, train_data, val_data, batch_size, block_siz
         for k in range(eval_iters):
             X, Y = get_batch(data, batch_size, block_size, device)
             with autocast(dtype=torch.bfloat16, enabled=(device == 'cuda')):
-                if model_type == 'precision':
+                if model_type in ('precision', 'precision_token', 'precision_hybrid'):
                     logits, _ = model(X, return_aux=False)
                 else:
                     logits, _ = model(X)
@@ -841,6 +845,18 @@ def train(args):
             n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
         )
         model = PPTransformerLM(config)
+    elif args.model_type == 'precision_token':
+        config = PPTokenGateConfig(
+            vocab_size=vocab_size, max_seq_len=block_size,
+            n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
+        )
+        model = PPTransformerLMTokenGate(config)
+    elif args.model_type == 'precision_hybrid':
+        config = PPHybridGateConfig(
+            vocab_size=vocab_size, max_seq_len=block_size,
+            n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
+        )
+        model = PPTransformerLMHybridGate(config)
     else:
         raise ValueError("Unknown model type")
     
@@ -871,6 +887,7 @@ def train(args):
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     
     t0 = time.time()
+
     
     def get_lr(it):
         if args.lr_decay_iters is None:
@@ -995,7 +1012,7 @@ def train(args):
                     iter_num += 1
                     continue
                 do_calib = args.surprise_calib and (iter_num % args.surprise_calib_interval == 0)
-                if args.model_type == 'precision':
+                if args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
                     with autocast(dtype=torch.bfloat16, enabled=use_bf16):
                         logits, aux = model(
                             X,
@@ -1012,7 +1029,7 @@ def train(args):
                     iter_num += 1
                     continue
                 loss = (loss_t * mask).sum() / denom
-                if do_calib and args.model_type == 'precision':
+                if do_calib and args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
                     z2 = aux.get("layer0_attn_z2")
                     if z2 is not None:
                         z2 = z2[:, 1:, :].squeeze(-1)
@@ -1036,14 +1053,13 @@ def train(args):
                             loss = loss + args.surprise_calib_weight * calib_loss
         else:
             X, Y = get_batch(train_data, args.batch_size, block_size, device)
-            if args.model_type == 'precision':
+            if args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
                 with autocast(dtype=torch.bfloat16, enabled=use_bf16):
                     logits, aux = model(X, return_aux=True)
                     loss = F.cross_entropy(logits.view(-1, logits.size(-1)), Y.view(-1))
             else:
                 with autocast(dtype=torch.bfloat16, enabled=use_bf16):
                     _, loss = model(X, Y)
-            
             
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -1063,7 +1079,7 @@ def train(args):
             
             # Extract metrics if available
             metrics_str = ""
-            if args.model_type == 'precision' and 'aux' in locals():
+            if args.model_type in ('precision', 'precision_token', 'precision_hybrid') and 'aux' in locals():
                 z2 = aux.get("layer0_attn_z2_mean", torch.tensor(0.0)).item()
                 K = aux.get("layer0_attn_K_mean", torch.tensor(0.0)).item()
                 metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}, grad_norm: {norm:.4f}"
@@ -1075,9 +1091,9 @@ def train(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--normal', action='store_true', help="Use run_experiment --normal training defaults.")
-    parser.add_argument('--model_type', type=str, required=True, choices=['standard', 'standard_plus', 'precision'])
+    parser.add_argument('--model_type', type=str, required=True, choices=['standard', 'standard_plus', 'precision', 'precision_token', 'precision_hybrid'])
     parser.add_argument('--data_dir', type=str, default=str(paths.DATA_DIR))
-    parser.add_argument('--dataset', type=str, choices=['normal', 'shifted', 'noise', 'recursive', 'associative', 'arc2'], help="Dataset shorthand (sets data_dir).")
+    parser.add_argument('--dataset', type=str, choices=['normal', 'shifted', 'noise', 'recursive', 'associative', 'arc2', 'maestro', 'wikitext2', 'wikitext2_sp', 'shiftmix', 'opportunity'], help="Dataset shorthand (sets data_dir).")
     parser.add_argument('--checkpoint_dir', type=str, default=str(paths.CHECKPOINT_DIR))
     parser.add_argument('--batch_size', type=int, default=32) # Standard small batch
     parser.add_argument('--seed', type=int, default=1337)
@@ -1165,8 +1181,30 @@ if __name__ == '__main__':
     if args.dataset:
         if args.dataset == 'arc2':
             args.data_dir = str(paths.DATA_DIR / "arc2")
+        elif args.dataset == 'maestro':
+            args.data_dir = str(paths.DATA_DIR / "realworld" / "maestro_tokens")
+        elif args.dataset == 'wikitext2':
+            args.data_dir = str(paths.DATA_DIR / "realworld" / "wikitext2_tokens")
+        elif args.dataset == 'wikitext2_sp':
+            args.data_dir = str(paths.DATA_DIR / "realworld" / "wikitext2_sp_tokens")
+        elif args.dataset == 'shiftmix':
+            args.data_dir = str(paths.DATA_DIR / "realworld" / "shiftmix_wt2_ptb")
+        elif args.dataset == 'opportunity':
+            args.data_dir = str(paths.DATA_DIR / "realworld" / "opportunity_tokens")
         else:
             args.data_dir = str(paths.DATA_DIR)
+    if args.dataset == 'opportunity' and not _arg_provided("--vocab_size"):
+        meta_path = os.path.join(args.data_dir, "dataset_meta.json")
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                meta_vocab = meta.get("vocab_size")
+                if isinstance(meta_vocab, int):
+                    args.vocab_size = meta_vocab
+            except Exception:
+                pass
+
     if args.lr_decay_iters is None:
         args.lr_decay_iters = args.max_iters
     if args.model_type == 'standard':
@@ -1183,7 +1221,7 @@ if __name__ == '__main__':
             args.n_layers = StandardPlusConfig.n_layers
         if args.n_heads is None:
             args.n_heads = StandardPlusConfig.n_heads
-    elif args.model_type == 'precision':
+    elif args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
         if args.d_model is None:
             args.d_model = PPConfig.d_model
         if args.n_layers is None:

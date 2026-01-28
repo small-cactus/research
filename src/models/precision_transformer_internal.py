@@ -91,6 +91,13 @@ class PPConfig:
 
     # Anti-optimizer-hacking
     detach_gates: bool = False
+    # Gate control
+    gate_mode: str = "anchored"  # anchored | always_on | always_off
+    # Optional: use token surprise (delta) as error energy for control
+    use_delta_e: bool = False
+    # Optional: transform delta into error energy
+    delta_e_mode: str = "raw"  # raw | abs_diff | sq_diff | entropy | nll_diff
+    delta_e_scale: float = 1.0
 
 def _clamp_log(x: torch.Tensor, min_log: float, max_log: float) -> torch.Tensor:
     x = torch.clamp(x, min=1e-12)
@@ -289,9 +296,13 @@ class PPBlock(nn.Module):
         u_hat: torch.Tensor,    # [B,T,D]
         G_seq: torch.Tensor,    # [B,T,1]
         init_states: Dict[str, torch.Tensor],  # keys: R,P,M,V,E each [B,1,1]
+        delta_e_seq: Optional[torch.Tensor] = None,  # [B,T,1]
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         eps = u - u_hat
-        e = (eps * eps).mean(dim=-1, keepdim=True)            # [B,T,1]
+        if self.cfg.use_delta_e and delta_e_seq is not None:
+            e = delta_e_seq
+        else:
+            e = (eps * eps).mean(dim=-1, keepdim=True)            # [B,T,1]
         phi = (u * u).mean(dim=-1, keepdim=True)              # [B,T,1]
 
         if self.cfg.detach_gates:
@@ -362,6 +373,7 @@ class PPBlock(nn.Module):
         self,
         s: torch.Tensor,                 # [B,T,D]
         G_seq: torch.Tensor,             # [B,T,1]
+        delta_e_seq: Optional[torch.Tensor] = None,
         return_full_states: bool = False
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         B, T, _ = s.shape
@@ -383,7 +395,7 @@ class PPBlock(nn.Module):
             "E": torch.full((B, 1, 1), float(self.cfg.E0), device=device, dtype=dtype),
         }
 
-        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_attn)
+        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_attn, delta_e_seq=delta_e_seq)
         aux_all.update({f"attn_{k}": v for k, v in aux.items()})
         if return_full_states:
             for k, v in aux_full.items():
@@ -402,7 +414,7 @@ class PPBlock(nn.Module):
             "E": torch.full((B, 1, 1), float(self.cfg.E0), device=device, dtype=dtype),
         }
 
-        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_mlp)
+        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_mlp, delta_e_seq=delta_e_seq)
         aux_all.update({f"mlp_{k}": v for k, v in aux.items()})
         if return_full_states:
             for k, v in aux_full.items():
@@ -442,7 +454,7 @@ class PPTransformerLM(nn.Module):
             torch.nn.init.zeros_(module.bias)
             torch.nn.init.ones_(module.weight)
 
-    def _anchored_gate_G(self, s: torch.Tensor, idx: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _anchored_gate_G(self, s: torch.Tensor, idx: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Computes anchored surprise delta(t) from a tied linear head on current state s.
         delta(t) = -log p_t(x_{t+1})
@@ -452,6 +464,14 @@ class PPTransformerLM(nn.Module):
         - delta_seq: [B,T,1]
         """
         B, T, _ = s.shape
+        if self.cfg.gate_mode == "always_on":
+            G_seq = torch.ones((B, T, 1), device=s.device, dtype=s.dtype)
+            delta_seq = torch.zeros((B, T, 1), device=s.device, dtype=s.dtype)
+            return G_seq, delta_seq, delta_seq
+        if self.cfg.gate_mode == "always_off":
+            G_seq = torch.zeros((B, T, 1), device=s.device, dtype=s.dtype)
+            delta_seq = torch.zeros((B, T, 1), device=s.device, dtype=s.dtype)
+            return G_seq, delta_seq, delta_seq
         s_g = self.gate_ln(s)
 
         # tied head without extra params
@@ -473,15 +493,33 @@ class PPTransformerLM(nn.Module):
         g = delta_seq - bar
         G_seq = torch.sigmoid(self.cfg.k_g * g)
 
+        # Build delta-based error signal if requested
+        if self.cfg.delta_e_mode == "entropy":
+            probs = torch.exp(logp)
+            ent = -(probs * logp).sum(dim=-1, keepdim=True)
+            delta_e_seq = ent
+        elif self.cfg.delta_e_mode == "abs_diff":
+            delta_e_seq = torch.abs(g)
+        elif self.cfg.delta_e_mode == "sq_diff":
+            delta_e_seq = g * g
+        elif self.cfg.delta_e_mode == "nll_diff":
+            delta_e_seq = torch.abs(g)
+        else:
+            delta_e_seq = delta_seq
+        if self.cfg.delta_e_scale != 1.0:
+            delta_e_seq = delta_e_seq * self.cfg.delta_e_scale
+
         if self.cfg.detach_gates:
-            return G_seq.detach(), delta_seq.detach()
-        return G_seq, delta_seq
+            return G_seq.detach(), delta_seq.detach(), delta_e_seq.detach()
+        return G_seq, delta_seq, delta_e_seq
 
     def forward(
         self,
         idx: torch.Tensor,
         return_aux: bool = False,
-        return_full_states: bool = False
+        return_full_states: bool = False,
+        gate_override: Optional[torch.Tensor] = None,
+        delta_e_override: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         B, T = idx.shape
         if T > self.cfg.max_seq_len:
@@ -496,9 +534,14 @@ class PPTransformerLM(nn.Module):
         state_out = []
         for li, blk in enumerate(self.blocks):
             # Anchored gate computed from current state (multi-timescale, low-latency channel)
-            G_seq, delta_seq = self._anchored_gate_G(s, idx)
+            if gate_override is not None and delta_e_override is not None:
+                G_seq = gate_override
+                delta_seq = delta_e_override
+                delta_e_seq = delta_e_override
+            else:
+                G_seq, delta_seq, delta_e_seq = self._anchored_gate_G(s, idx)
             
-            s, aux = blk(s, G_seq, return_full_states=return_full_states)
+            s, aux = blk(s, G_seq, delta_e_seq=delta_e_seq, return_full_states=return_full_states)
 
             if return_aux:
                 aux_out[f"layer{li}_delta_mean"] = delta_seq.mean().detach()

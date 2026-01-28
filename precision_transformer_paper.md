@@ -233,7 +233,6 @@ Additional implementation notes:
 
 ## 7. Limitations and Scope
 
-- Single-seed results only (seed=1337); no mean +/- std across seeds.
 - Baseline parity evidence is limited to shared hyperparameters and checkpoint selection; training curves and ECE for Standard vs Standard+ are not reported.
 - All evaluations are synthetic; no real-world benchmarks are included.
 

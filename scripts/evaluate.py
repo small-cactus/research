@@ -9,6 +9,7 @@ import argparse
 import numpy as np
 import json
 import inspect
+import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT)
@@ -20,10 +21,10 @@ from src.models.precision_transformer_internal import PPTransformerLM as PPTrans
 from src.data.generate_data import _arc2_task_generator, ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
 from src.utils import paths
 from src.utils.checkpoints import normalize_state_dict
+from src.data.midi_tokenizer import MidiTokenizerConfig, build_vocab
 
 
-from sklearn.metrics import roc_auc_score
-from scipy.stats import spearmanr
+
 
 def _arc2_special_tokens(vocab_size):
     names = ["TASK_START", "TASK_END", "TRAIN", "TEST", "PAIR", "INPUT", "OUTPUT"]
@@ -152,6 +153,274 @@ def _sample_next_token(logits, temperature, top_k, generator):
     probs = F.softmax(logits, dim=-1)
     return int(torch.multinomial(probs, num_samples=1, generator=generator).item())
 
+def _print_progress(prefix, current, total):
+    if total <= 0:
+        return
+    width = 30
+    frac = min(max(current / total, 0.0), 1.0)
+    filled = int(width * frac)
+    bar = "#" * filled + "-" * (width - filled)
+    pct = int(frac * 100)
+    sys.stderr.write(f"\r{prefix} [{bar}] {pct:3d}% ({current}/{total})")
+    sys.stderr.flush()
+
+def _maybe_build_eval_cudagraph(model, model_type, device, block_size):
+    if device != "cuda":
+        return None
+    if model_type in ("precision", "precision_token", "precision_hybrid"):
+        return None
+    try:
+        static_idx = torch.zeros((1, block_size), device=device, dtype=torch.long)
+
+        def _forward():
+            logits, _ = model(static_idx)
+            return logits
+
+        for _ in range(3):
+            _forward()
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_logits = _forward()
+
+        def _graph_logits(idx_tensor):
+            static_idx.copy_(idx_tensor)
+            graph.replay()
+            return static_logits
+
+        print("[Eval] Using CUDA graphs for eval forward.", file=sys.stderr)
+        return _graph_logits
+    except Exception as exc:
+        print(f"[Eval] CUDA graph init failed, falling back: {exc}", file=sys.stderr)
+        return None
+
+def _maestro_is_dataset(args):
+    if args.dataset in ("maestro_val", "maestro_test"):
+        return True
+    data_dir = os.path.basename(os.path.normpath(args.data_dir))
+    return data_dir.lower() == "maestro_tokens"
+
+def _safe_spearmanr(x, y):
+    try:
+        from scipy.stats import spearmanr  # type: ignore
+        return spearmanr(x, y)
+    except Exception:
+        return float("nan"), None
+
+def _safe_roc_auc_score(labels, scores):
+    try:
+        from sklearn.metrics import roc_auc_score  # type: ignore
+        return float(roc_auc_score(labels, scores))
+    except Exception:
+        return float("nan")
+
+
+def _maestro_bin_to_velocity(bin_idx, bins):
+    if bins <= 1:
+        return 64
+    v = int((bin_idx + 0.5) * (128.0 / bins))
+    return max(1, min(v, 127))
+
+def _maestro_tokens_to_midi(tokens, cfg, vocab):
+    try:
+        import pretty_midi  # type: ignore
+    except Exception as exc:
+        raise ImportError("pretty_midi is required to write MIDI samples.") from exc
+
+    pm = pretty_midi.PrettyMIDI()
+    inst = pretty_midi.Instrument(program=0, is_drum=False, name="Model")
+
+    current_time = 0.0
+    current_velocity = 64
+    active = {}  # pitch -> (start_time, velocity)
+
+    for tok in tokens:
+        t = int(tok)
+        if t == vocab.eos_token:
+            continue
+        if vocab.time_shift_base <= t < vocab.time_shift_base + vocab.max_time_shift_steps:
+            shift = (t - vocab.time_shift_base + 1) * cfg.time_step
+            current_time += float(shift)
+            continue
+        if vocab.velocity_base <= t < vocab.velocity_base + cfg.velocity_bins:
+            bin_idx = t - vocab.velocity_base
+            current_velocity = _maestro_bin_to_velocity(bin_idx, cfg.velocity_bins)
+            continue
+        if vocab.note_on_base <= t < vocab.note_on_base + 128:
+            pitch = t - vocab.note_on_base
+            if pitch in active:
+                start, vel = active[pitch]
+                end = max(current_time, start + cfg.time_step)
+                inst.notes.append(pretty_midi.Note(velocity=vel, pitch=pitch, start=start, end=end))
+            active[pitch] = (current_time, current_velocity)
+            continue
+        if vocab.note_off_base <= t < vocab.note_off_base + 128:
+            pitch = t - vocab.note_off_base
+            if pitch in active:
+                start, vel = active.pop(pitch)
+                end = max(current_time, start + cfg.time_step)
+                inst.notes.append(pretty_midi.Note(velocity=vel, pitch=pitch, start=start, end=end))
+            continue
+
+    # Close any lingering notes
+    for pitch, (start, vel) in active.items():
+        end = start + max(cfg.time_step, 0.1)
+        inst.notes.append(pretty_midi.Note(velocity=vel, pitch=pitch, start=start, end=end))
+
+    pm.instruments.append(inst)
+    return pm
+
+def _maestro_write_visuals(pm, out_base_path, cfg):
+    try:
+        import matplotlib.pyplot as plt  # type: ignore
+    except Exception as exc:
+        raise ImportError("matplotlib is required for Maestro plots.") from exc
+
+    if not pm.instruments or not pm.instruments[0].notes:
+        return None
+
+    end_time = pm.get_end_time()
+    max_time = min(end_time, 60.0)
+    fs = max(1, int(round(1.0 / cfg.time_step)))
+    max_frames = max(1, int(max_time * fs))
+
+    roll = pm.get_piano_roll(fs=fs)
+    roll = roll[:, :max_frames]
+
+    pitch_min = 21
+    pitch_max = 108
+    roll = roll[pitch_min : pitch_max + 1]
+
+    times = np.linspace(0, max_time, roll.shape[1], endpoint=False)
+    density = roll.sum(axis=0)
+
+    pitches = []
+    for inst in pm.instruments:
+        for note in inst.notes:
+            if note.start <= max_time:
+                pitches.append(note.pitch)
+
+    fig, axes = plt.subplots(3, 1, figsize=(12, 8), gridspec_kw={"height_ratios": [3, 1, 1]})
+
+    axes[0].imshow(
+        roll,
+        aspect="auto",
+        origin="lower",
+        cmap="magma",
+        extent=[0, max_time, pitch_min, pitch_max + 1],
+    )
+    axes[0].set_ylabel("MIDI pitch")
+    axes[0].set_title("Piano roll (velocities)")
+
+    axes[1].plot(times, density)
+    axes[1].set_ylabel("Velocity sum")
+    axes[1].set_title("Note density")
+
+    axes[2].hist(pitches, bins=range(0, 129), color="#4c78a8")
+    axes[2].set_xlabel("MIDI pitch")
+    axes[2].set_ylabel("Count")
+    axes[2].set_title("Pitch histogram")
+
+    fig.tight_layout()
+    out_path = f"{out_base_path}_plot.png"
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return out_path
+
+def _maestro_generate_sample(model, model_type, data, args, device):
+    cfg = MidiTokenizerConfig()
+    vocab = build_vocab(cfg)
+
+    if len(data) < 10:
+        return None
+
+    use_cudagraphs = device == "cuda"
+    prompt_len = min(128, args.block_size)
+    if use_cudagraphs:
+        if len(data) < args.block_size + 1:
+            use_cudagraphs = False
+        else:
+            prompt_len = args.block_size
+    rng = np.random.default_rng(0)
+    max_start = max(1, len(data) - prompt_len - 1)
+    start_idx = int(rng.integers(0, max_start))
+    prompt = data[start_idx : start_idx + prompt_len].astype(np.int64).tolist()
+
+    max_gen_tokens = 2048
+    temperature = 1.0
+    top_k = 50
+    generator = torch.Generator(device=device)
+    generator.manual_seed(0)
+
+    logits_fn = None
+    if use_cudagraphs:
+        try:
+            static_idx = torch.zeros((1, args.block_size), device=device, dtype=torch.long)
+
+            def _forward():
+                if model_type == "precision":
+                    logits, _ = model(static_idx, return_aux=False, return_full_states=False)
+                else:
+                    logits, _ = model(static_idx)
+                return logits
+
+            # Warmup
+            for _ in range(3):
+                _forward()
+            torch.cuda.synchronize()
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                static_logits = _forward()
+
+            def _graph_logits(idx_tensor):
+                static_idx.copy_(idx_tensor)
+                graph.replay()
+                return static_logits[:, -1, :]
+
+            logits_fn = _graph_logits
+            print("[Maestro] Using CUDA graphs for generation.", file=sys.stderr)
+        except Exception as exc:
+            logits_fn = None
+            use_cudagraphs = False
+            print(f"[Maestro] CUDA graph init failed, falling back: {exc}", file=sys.stderr)
+
+    seq = list(prompt)
+    eos_logged = False
+    for i in range(max_gen_tokens):
+        ctx = seq[-args.block_size:]
+        idx = torch.tensor(ctx, dtype=torch.long, device=device).unsqueeze(0)
+        if logits_fn is not None:
+            logits = logits_fn(idx)
+        else:
+            logits = _model_next_logits(model, model_type, idx, args.block_size, args.force_r)
+        next_tok = _sample_next_token(logits, temperature, top_k, generator)
+        seq.append(int(next_tok))
+        if i == 0 or (i + 1) % 25 == 0 or next_tok == vocab.eos_token:
+            _print_progress("[Maestro] Generating MIDI", i + 1, max_gen_tokens)
+        if next_tok == vocab.eos_token and not eos_logged:
+            eos_logged = True
+            print(f"\n[Maestro] EOS emitted at token {i + 1}; continuing generation.", file=sys.stderr)
+    sys.stderr.write("\n")
+
+    generated = seq[prompt_len:]
+    if not generated:
+        generated = seq
+
+    pm = _maestro_tokens_to_midi(generated, cfg, vocab)
+    out_dir = paths.OUTPUT_DIR / "maestro_samples"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time())
+    out_path = out_dir / f"{args.model_type}_{args.dataset}_sample_{ts}.mid"
+    pm.write(str(out_path))
+    plot_path = None
+    try:
+        plot_path = _maestro_write_visuals(pm, str(out_path).rsplit(".", 1)[0], cfg)
+    except Exception as exc:
+        print(f"[Maestro] Plot generation failed: {exc}", file=sys.stderr)
+    return str(out_path), plot_path
+
 def _model_next_logits(model, model_type, idx, max_seq_len, force_r):
     if idx.size(1) > max_seq_len:
         idx = idx[:, -max_seq_len:]
@@ -271,9 +540,50 @@ def evaluate(args):
     if not os.path.exists(ckpt_path):
         print(json.dumps({"error": f"Checkpoint not found: {ckpt_path}"}))
         return
+    raw_state = torch.load(ckpt_path, map_location="cpu")
+    state = normalize_state_dict(raw_state)
+    if not getattr(args, "_vocab_size_user", False):
+        ckpt_vocab = None
+        for key in ("transformer.wte.weight", "tok_emb.weight"):
+            if key in state:
+                ckpt_vocab = int(state[key].shape[0])
+                break
+        if ckpt_vocab is not None and ckpt_vocab != args.vocab_size:
+            print(f"[Eval] Overriding vocab_size={args.vocab_size} with checkpoint vocab_size={ckpt_vocab}.", file=sys.stderr)
+            args.vocab_size = ckpt_vocab
+
+    def _apply_pp_overrides(cfg, run_args):
+        # Apply tuned defaults for Opportunity if requested
+        if run_args.pp_opportunity_tuned and run_args.dataset in (
+            "opportunity_val",
+            "opportunity_test",
+            "opportunity_shifted_val",
+            "opportunity_shifted_test",
+        ):
+            if run_args.pp_beta is None: run_args.pp_beta = 1.05
+            if run_args.pp_v0 is None: run_args.pp_v0 = 0.02
+            if run_args.pp_alpha is None: run_args.pp_alpha = 8.0
+            if run_args.pp_gamma is None: run_args.pp_gamma = 6.0
+            if run_args.pp_k_g is None: run_args.pp_k_g = 1.0
+            if run_args.pp_lam_M is None: run_args.pp_lam_M = 0.10
+            if run_args.pp_lam_V is None: run_args.pp_lam_V = 0.10
+
+        if run_args.pp_alpha is not None: cfg.alpha = run_args.pp_alpha
+        if run_args.pp_beta is not None: cfg.beta = run_args.pp_beta
+        if run_args.pp_gamma is not None: cfg.gamma = run_args.pp_gamma
+        if run_args.pp_v0 is not None: cfg.v0 = run_args.pp_v0
+        if run_args.pp_k_g is not None: cfg.k_g = run_args.pp_k_g
+        if run_args.pp_lam_M is not None: cfg.lam_M = run_args.pp_lam_M
+        if run_args.pp_lam_V is not None: cfg.lam_V = run_args.pp_lam_V
+        if run_args.pp_lam_E is not None: cfg.lam_E = run_args.pp_lam_E
+        if run_args.pp_eta_R is not None: cfg.eta_R = run_args.pp_eta_R
+        if run_args.pp_gate_mode is not None: cfg.gate_mode = run_args.pp_gate_mode
+        if run_args.pp_use_delta_e: cfg.use_delta_e = True
+        if run_args.pp_delta_e_mode is not None: cfg.delta_e_mode = run_args.pp_delta_e_mode
+        if run_args.pp_delta_e_scale is not None: cfg.delta_e_scale = run_args.pp_delta_e_scale
 
     # Helper to load correct config
-    def get_model(model_type, vocab_size, max_seq_len, n_layers, n_heads, d_model, use_normal_precision):
+    def get_model(model_type, vocab_size, max_seq_len, n_layers, n_heads, d_model, use_normal_precision, run_args):
         if model_type == 'standard':
             config = StandardConfig(
                 vocab_size=vocab_size, max_seq_len=max_seq_len,
@@ -296,10 +606,25 @@ def evaluate(args):
                 vocab_size=vocab_size, max_seq_len=max_seq_len,
                 n_layers=n_layers, n_heads=n_heads, d_model=d_model,
             )
+            _apply_pp_overrides(config, run_args)
             return PPTransformerLM(config)
+        elif model_type == 'precision_token':
+            from src.models.precision_transformer_token_gate import PPTransformerLMTokenGate, PPTokenGateConfig
+            config = PPTokenGateConfig(
+                vocab_size=vocab_size, max_seq_len=max_seq_len,
+                n_layers=n_layers, n_heads=n_heads, d_model=d_model,
+            )
+            return PPTransformerLMTokenGate(config)
+        elif model_type == 'precision_hybrid':
+            from src.models.precision_transformer_hybrid_gate import PPTransformerLMHybridGate, PPHybridGateConfig
+            config = PPHybridGateConfig(
+                vocab_size=vocab_size, max_seq_len=max_seq_len,
+                n_layers=n_layers, n_heads=n_heads, d_model=d_model,
+            )
+            return PPTransformerLMHybridGate(config)
         return None
 
-    model = get_model(args.model_type, args.vocab_size, args.block_size, args.n_layers, args.n_heads, args.d_model, args.use_normal_precision)
+    model = get_model(args.model_type, args.vocab_size, args.block_size, args.n_layers, args.n_heads, args.d_model, args.use_normal_precision, args)
 
     # Detect precision-model forward capabilities (stateful vs stateless)
     supports_state_in = False
@@ -324,7 +649,6 @@ def evaluate(args):
         if isinstance(obj, dict):
             return {k: _detach_state(v) for k, v in obj.items()}
         return obj
-    state = normalize_state_dict(torch.load(ckpt_path, map_location=device))
     try:
         model.load_state_dict(state)
     except RuntimeError as e:
@@ -426,7 +750,15 @@ def evaluate(args):
 
 
     state = None # Initialize state for stateful models
+    graph_logits = _maybe_build_eval_cudagraph(model, args.model_type, device, args.block_size)
     
+    # Optional: NLL-based gate for precision
+    use_nll_gate = args.model_type == "precision" and args.pp_delta_e_mode == "nll_diff"
+
+    if use_nll_gate:
+        from src.models.pp_gate_nll import NLLGateConfig, build_nll_gate
+        nll_gate_cfg = NLLGateConfig(lam_delta=0.05, k_g=1.0, delta_e_scale=1.0)
+
     for i in range(max_steps):
         # Sequential chunks
         start_idx = i * args.block_size
@@ -440,26 +772,51 @@ def evaluate(args):
         
         # Inference (No Gradients)
         with torch.no_grad():
-            if args.model_type == 'precision':
-                forward_kwargs = {"return_aux": True, "return_full_states": True}
-                if supports_state_in:
-                    forward_kwargs["state_in"] = state
-                if supports_force_r and args.force_r is not None:
-                    forward_kwargs["force_r_value"] = args.force_r
-                if supports_return_state:
-                    forward_kwargs["return_state"] = True
-
-                out = model(x, **forward_kwargs)
-                if supports_return_state:
-                    logits, aux_out, state_out = out
+            if args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
+                if use_nll_gate:
+                    # First pass: get logits for NLL-based gate
+                    out = model(x, return_aux=True, return_full_states=True)
+                    if isinstance(out, tuple) and len(out) == 3:
+                        logits_first, aux_first, _ = out
+                    else:
+                        logits_first, aux_first = out
+                    # Build NLL sequence for gate
+                    logp = F.log_softmax(logits_first, dim=-1)
+                    nll = -logp.gather(dim=-1, index=y.unsqueeze(-1)).squeeze(-1)  # [B,T]
+                    nll_seq = nll.unsqueeze(-1)
+                    G_seq, delta_e_seq = build_nll_gate(nll_seq, nll_gate_cfg)
+                    # Second pass: use NLL gate + delta_e_seq
+                    logits, aux_out = model(
+                        x,
+                        return_aux=True,
+                        return_full_states=True,
+                        gate_override=G_seq,
+                        delta_e_override=delta_e_seq,
+                    )
+                    aux = aux_out
                 else:
-                    logits, aux_out = out
-                    state_out = None
+                    forward_kwargs = {"return_aux": True, "return_full_states": True}
+                    if supports_state_in:
+                        forward_kwargs["state_in"] = state
+                    if supports_force_r and args.force_r is not None:
+                        forward_kwargs["force_r_value"] = args.force_r
+                    if supports_return_state:
+                        forward_kwargs["return_state"] = True
 
-                aux = aux_out
-                state = _detach_state(state_out) if state_out is not None else None
+                    out = model(x, **forward_kwargs)
+                    if supports_return_state:
+                        logits, aux_out, state_out = out
+                    else:
+                        logits, aux_out = out
+                        state_out = None
+
+                    aux = aux_out
+                    state = _detach_state(state_out) if state_out is not None else None
             else:
-                logits, _ = model(x)
+                if graph_logits is not None:
+                    logits = graph_logits(x)
+                else:
+                    logits, _ = model(x)
                 # Compute Entropy for Standard as baseline signal
                 probs = F.softmax(logits, dim=-1)
                 log_probs = F.log_softmax(logits, dim=-1)
@@ -491,7 +848,7 @@ def evaluate(args):
             # NLL
             all_nll.append(loss_t.cpu().numpy().flatten())
             
-            if args.model_type == 'precision':
+            if args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
                 # Precision Signals
                 z2 = aux.get('layer0_attn_z2', torch.zeros_like(loss_t)).cpu().numpy().flatten()
                 c_val = aux.get('layer0_attn_c', torch.zeros_like(loss_t)).cpu().numpy().flatten()
@@ -571,13 +928,13 @@ def evaluate(args):
             # Filter NaNs
             valid = ~np.isnan(full_nll) & ~np.isnan(full_unc)
             if valid.sum() > 10:
-                spearman_rho, _ = spearmanr(full_unc[valid], full_nll[valid])
+                spearman_rho, _ = _safe_spearmanr(full_unc[valid], full_nll[valid])
     
     # UEC (Uncertainty-Error Correlation: P vs Loss)
     if len(full_nll) > 10 and len(full_P) > 10:
             valid = ~np.isnan(full_nll) & ~np.isnan(full_P)
             if valid.sum() > 10:
-                uec, _ = spearmanr(full_P[valid], full_nll[valid])
+                uec, _ = _safe_spearmanr(full_P[valid], full_nll[valid])
 
     # Residual Autocorrelation (ACF of z2)
     if len(full_unc) > 10:
@@ -597,12 +954,143 @@ def evaluate(args):
         
         if len(np.unique(full_labels)) > 1:
             try:
-                auc_c = roc_auc_score(full_labels, full_chg)
+                auc_c = _safe_roc_auc_score(full_labels, full_chg)
             except:
                 auc_c = 0.5
+
+    # Change-point diagnostics (print around 0->1 boundaries)
+    change_stats = None
+    if labels is not None and len(all_labels) > 0:
+        full_labels = np.concatenate(all_labels)
+        full_nll = np.concatenate(all_nll) if all_nll else np.array([])
+        min_len = len(full_labels)
+        if len(full_chg) > 0:
+            min_len = min(min_len, len(full_chg))
+        if len(full_nll) > 0:
+            min_len = min(min_len, len(full_nll))
+        full_labels = full_labels[:min_len]
+        if len(full_chg) > 0:
+            full_chg = full_chg[:min_len]
+        if len(full_nll) > 0:
+            full_nll = full_nll[:min_len]
+
+        # boundary indices where label changes 0 -> 1
+        change_idx = np.where((full_labels[1:] == 1) & (full_labels[:-1] == 0))[0] + 1
+        if change_idx.size > 0:
+            win = 5
+            def _window_mean(arr, center, offset):
+                if arr.size == 0:
+                    return float("nan")
+                start = max(0, center + offset - win)
+                end = min(arr.size, center + offset + win + 1)
+                if end <= start:
+                    return float("nan")
+                return float(arr[start:end].mean())
+
+            # Aggregate means around change points
+            pre = []
+            at = []
+            post = []
+            for idx in change_idx:
+                pre.append(_window_mean(full_nll, idx, -win))
+                at.append(_window_mean(full_nll, idx, 0))
+                post.append(_window_mean(full_nll, idx, win))
+            nll_pre = float(np.nanmean(pre))
+            nll_at = float(np.nanmean(at))
+            nll_post = float(np.nanmean(post))
+            change_stats = {
+                "count": int(change_idx.size),
+                "window": int(win),
+                "nll_pre": float(nll_pre),
+                "nll_at": float(nll_at),
+                "nll_post": float(nll_post),
+            }
+
+            if args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
+                z2 = np.concatenate(all_signal_uncertainty) if all_signal_uncertainty else np.array([])
+                c_val = np.concatenate(all_signal_change) if all_signal_change else np.array([])
+                K_val = np.concatenate(all_K) if all_K else np.array([])
+                R_val = np.concatenate(all_R) if all_R else np.array([])
+
+                min_len2 = min_len
+                for arr in (z2, c_val, K_val, R_val):
+                    if arr.size > 0:
+                        min_len2 = min(min_len2, arr.size)
+                z2 = z2[:min_len2] if z2.size > 0 else z2
+                c_val = c_val[:min_len2] if c_val.size > 0 else c_val
+                K_val = K_val[:min_len2] if K_val.size > 0 else K_val
+                R_val = R_val[:min_len2] if R_val.size > 0 else R_val
+                change_idx2 = change_idx[change_idx < min_len2]
+
+                def _agg(arr):
+                    pre = []
+                    at = []
+                    post = []
+                    for idx in change_idx2:
+                        pre.append(_window_mean(arr, idx, -win))
+                        at.append(_window_mean(arr, idx, 0))
+                        post.append(_window_mean(arr, idx, win))
+                    return float(np.nanmean(pre)), float(np.nanmean(at)), float(np.nanmean(post))
+
+                z2_pre, z2_at, z2_post = _agg(z2) if z2.size > 0 else (float("nan"),) * 3
+                c_pre, c_at, c_post = _agg(c_val) if c_val.size > 0 else (float("nan"),) * 3
+                K_pre, K_at, K_post = _agg(K_val) if K_val.size > 0 else (float("nan"),) * 3
+                R_pre, R_at, R_post = _agg(R_val) if R_val.size > 0 else (float("nan"),) * 3
+                if change_stats is not None:
+                    change_stats.update({
+                        "z2_pre": float(z2_pre),
+                        "z2_at": float(z2_at),
+                        "z2_post": float(z2_post),
+                        "c_pre": float(c_pre),
+                        "c_at": float(c_at),
+                        "c_post": float(c_post),
+                        "K_pre": float(K_pre),
+                        "K_at": float(K_at),
+                        "K_post": float(K_post),
+                        "R_pre": float(R_pre),
+                        "R_at": float(R_at),
+                        "R_post": float(R_post),
+                    })
+
+                print(
+                    f"[ChangePts] N={len(change_idx2)} win={win} | "
+                    f"NLL pre/at/post {nll_pre:.4f}/{nll_at:.4f}/{nll_post:.4f} | "
+                    f"z2 {z2_pre:.3f}/{z2_at:.3f}/{z2_post:.3f} | "
+                    f"c {c_pre:.3f}/{c_at:.3f}/{c_post:.3f} | "
+                    f"K {K_pre:.3f}/{K_at:.3f}/{K_post:.3f} | "
+                    f"R {R_pre:.3f}/{R_at:.3f}/{R_post:.3f}",
+                    file=sys.stderr
+                )
+            else:
+                ent = np.concatenate(all_signal_uncertainty) if all_signal_uncertainty else np.array([])
+                ent = ent[:min_len] if ent.size > 0 else ent
+                ent_pre, ent_at, ent_post = (float("nan"),) * 3
+                if ent.size > 0:
+                    pre = []
+                    at = []
+                    post = []
+                    for idx in change_idx:
+                        pre.append(_window_mean(ent, idx, -win))
+                        at.append(_window_mean(ent, idx, 0))
+                        post.append(_window_mean(ent, idx, win))
+                    ent_pre = float(np.nanmean(pre))
+                    ent_at = float(np.nanmean(at))
+                    ent_post = float(np.nanmean(post))
+                if change_stats is not None:
+                    change_stats.update({
+                        "entropy_pre": float(ent_pre),
+                        "entropy_at": float(ent_at),
+                        "entropy_post": float(ent_post),
+                    })
+                print(
+                    f"[ChangePts] N={len(change_idx)} win={win} | "
+                    f"NLL pre/at/post {nll_pre:.4f}/{nll_at:.4f}/{nll_post:.4f} | "
+                    f"entropy {ent_pre:.3f}/{ent_at:.3f}/{ent_post:.3f}",
+                    file=sys.stderr
+                )
                 
     # Noise Ratio
-    if mask is not None and len(full_R) > 0 and args.model_type == 'precision':
+    if mask is not None and len(full_R) > 0 and args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
         full_mask = np.concatenate(all_mask)
         min_len = min(len(full_mask), len(full_R))
         full_mask = full_mask[:min_len]
@@ -639,13 +1127,27 @@ def evaluate(args):
         "mean_R": float(mean_R),
         "r_noise_ratio": float(r_noise_ratio)
     }
+    if change_stats is not None:
+        results["change_stats"] = change_stats
+
+    if _maestro_is_dataset(args):
+        try:
+            sample_path, plot_path = _maestro_generate_sample(model, args.model_type, data, args, device)
+            if sample_path:
+                results["maestro_sample_path"] = sample_path
+                print(f"[Maestro] Wrote sample to {sample_path}", file=sys.stderr)
+            if plot_path:
+                results["maestro_plot_path"] = plot_path
+                print(f"[Maestro] Wrote plot to {plot_path}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[Maestro] Sample generation failed: {exc}", file=sys.stderr)
     
     return results
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--normal', action='store_true', help="Run the full 'normal' evaluation suite (Standard vs Precision on Val/Shifted/Random).")
-    parser.add_argument('--model_type', type=str, default=None, choices=['standard', 'standard_plus', 'precision'], help="Model type (required unless --normal).")
+    parser.add_argument('--model_type', type=str, default=None, choices=['standard', 'standard_plus', 'precision', 'precision_token', 'precision_hybrid'], help="Model type (required unless --normal).")
     parser.add_argument('--use_normal_precision', action='store_true', help="Use the full precision_transformer.py implementation (not internal).")
     parser.add_argument('--d_model', type=int, default=None)
     parser.add_argument('--checkpoint_dir', type=str, default=str(paths.CHECKPOINT_DIR))
@@ -657,7 +1159,7 @@ if __name__ == '__main__':
     parser.add_argument('--n_heads', type=int, default=None)
     # analysis_mode removed, always on
     
-    parser.add_argument('--dataset', type=str, choices=['val', 'test_shifted', 'test_noise', 'test_recursive', 'test_associative', 'arc2'], help="Short name for dataset")
+    parser.add_argument('--dataset', type=str, choices=['val', 'test_shifted', 'test_noise', 'test_recursive', 'test_associative', 'arc2', 'maestro_val', 'maestro_test', 'wikitext_val', 'wikitext_test', 'ptb_val', 'ptb_test', 'wikitext_sp_val', 'wikitext_sp_test', 'ptb_sp_val', 'ptb_sp_test', 'shiftmix_val', 'shiftmix_test', 'opportunity_val', 'opportunity_test', 'opportunity_shifted_val', 'opportunity_shifted_test', 'synthetic_shifted_val', 'synthetic_shifted_test'], help="Short name for dataset")
     parser.add_argument('--force_r', type=float, default=None, help="Manually override R (expected noise) to a fixed value, disabling updates.")
     parser.add_argument('--grad_updates', action='store_true', help="Enable gradient updates during inference (Test-Time Training).")
     parser.add_argument('--ttt_lr', type=float, default=0.05, help="Learning rate for test-time updates.")
@@ -670,10 +1172,109 @@ if __name__ == '__main__':
     parser.add_argument('--arc_seed', type=int, default=0, help="Random seed for ARC sampling.")
     parser.add_argument('--arc_eval_from_data', action='store_true', help="Evaluate ARC2 from data file instead of generating new tasks.")
     parser.add_argument('--compile', action='store_true', help="Use torch.compile for model (precision recommended).")
+    parser.add_argument('--pp_opportunity_tuned', action='store_true', help="Use tuned PP thresholds for Opportunity datasets.")
+    parser.add_argument('--pp_alpha', type=float, default=None)
+    parser.add_argument('--pp_beta', type=float, default=None)
+    parser.add_argument('--pp_gamma', type=float, default=None)
+    parser.add_argument('--pp_v0', type=float, default=None)
+    parser.add_argument('--pp_k_g', type=float, default=None)
+    parser.add_argument('--pp_lam_M', type=float, default=None)
+    parser.add_argument('--pp_lam_V', type=float, default=None)
+    parser.add_argument('--pp_lam_E', type=float, default=None)
+    parser.add_argument('--pp_eta_R', type=float, default=None)
+    parser.add_argument('--pp_gate_mode', type=str, default=None, choices=['anchored', 'always_on', 'always_off'])
+    parser.add_argument('--pp_use_delta_e', action='store_true', help="Use token surprise (delta) as error energy for control.")
+    parser.add_argument('--pp_delta_e_mode', type=str, default=None, choices=['raw', 'abs_diff', 'sq_diff', 'entropy', 'nll_diff'])
+    parser.add_argument('--pp_delta_e_scale', type=float, default=None)
     
     # === NEW: Relational Learning System ===
     
     args = parser.parse_args()
+    argv = sys.argv[1:]
+    def _arg_provided(name):
+        return any(a == name or a.startswith(name + "=") for a in argv)
+    args._vocab_size_user = _arg_provided("--vocab_size")
+
+    def _load_vocab_from_meta(data_dir):
+        meta_path = os.path.join(data_dir, "dataset_meta.json")
+        if not os.path.exists(meta_path):
+            return None
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            vocab = meta.get("vocab_size")
+            if isinstance(vocab, int):
+                return vocab
+        except Exception:
+            return None
+        return None
+
+    def _apply_dataset_map(run_args):
+        dataset_map = {
+            "val": ("val.bin", None, None),
+            "test_shifted": ("test_shifted.bin", None, None),
+            "test_noise": ("test_noise.bin", None, None),
+            "test_recursive": ("test_recursive.bin", None, None),
+            "test_associative": ("test_associative.bin", None, None),
+            "arc2": ("val.bin", str(paths.DATA_DIR / "arc2"), None),
+            "maestro_val": ("val.bin", str(paths.DATA_DIR / "realworld" / "maestro_tokens"), None),
+            "maestro_test": ("test.bin", str(paths.DATA_DIR / "realworld" / "maestro_tokens"), None),
+            "wikitext_val": ("val.bin", str(paths.DATA_DIR / "realworld" / "wikitext2_tokens"), None),
+            "wikitext_test": ("test.bin", str(paths.DATA_DIR / "realworld" / "wikitext2_tokens"), None),
+            "ptb_val": ("val.bin", str(paths.DATA_DIR / "realworld" / "ptb_shift_tokens"), None),
+            "ptb_test": ("test.bin", str(paths.DATA_DIR / "realworld" / "ptb_shift_tokens"), None),
+            "wikitext_sp_val": ("val.bin", str(paths.DATA_DIR / "realworld" / "wikitext2_sp_tokens"), None),
+            "wikitext_sp_test": ("test.bin", str(paths.DATA_DIR / "realworld" / "wikitext2_sp_tokens"), None),
+            "ptb_sp_val": ("val.bin", str(paths.DATA_DIR / "realworld" / "ptb_sp_tokens"), None),
+            "ptb_sp_test": ("test.bin", str(paths.DATA_DIR / "realworld" / "ptb_sp_tokens"), None),
+            "shiftmix_val": ("val.bin", str(paths.DATA_DIR / "realworld" / "shiftmix_wt2_ptb"), None),
+            "shiftmix_test": ("test.bin", str(paths.DATA_DIR / "realworld" / "shiftmix_wt2_ptb"), None),
+            "opportunity_val": ("val.bin", str(paths.DATA_DIR / "realworld" / "opportunity_tokens"), None),
+            "opportunity_test": ("test.bin", str(paths.DATA_DIR / "realworld" / "opportunity_tokens"), None),
+            "opportunity_shifted_val": ("val.bin", str(paths.DATA_DIR / "realworld" / "opportunity_shifted_tokens"), None),
+            "opportunity_shifted_test": ("test.bin", str(paths.DATA_DIR / "realworld" / "opportunity_shifted_tokens"), None),
+            "synthetic_shifted_val": ("val.bin", str(paths.DATA_DIR / "synthetic_shifted_tokens"), None),
+            "synthetic_shifted_test": ("test.bin", str(paths.DATA_DIR / "synthetic_shifted_tokens"), None),
+        }
+
+        if run_args.dataset and run_args.dataset in dataset_map:
+            data_file, data_dir, vocab_size = dataset_map[run_args.dataset]
+            run_args.data_file = data_file
+            if data_dir is not None:
+                run_args.data_dir = data_dir
+            if not _arg_provided("--vocab_size"):
+                if vocab_size is not None:
+                    run_args.vocab_size = vocab_size
+                else:
+                    meta_vocab = _load_vocab_from_meta(run_args.data_dir)
+                    if meta_vocab is not None:
+                        run_args.vocab_size = meta_vocab
+
+            if run_args.dataset in ("maestro_val", "maestro_test"):
+                if run_args.d_model is None: run_args.d_model = 256
+                if run_args.n_layers is None: run_args.n_layers = 4
+                if run_args.n_heads is None: run_args.n_heads = 8
+                print("[Maestro] Using --normal model defaults for eval (d_model=256, n_layers=4, n_heads=8).", file=sys.stderr)
+            if run_args.dataset in ("wikitext_val", "wikitext_test"):
+                if run_args.d_model is None: run_args.d_model = 256
+                if run_args.n_layers is None: run_args.n_layers = 4
+                if run_args.n_heads is None: run_args.n_heads = 8
+                print("[WikiText2] Using --normal model defaults for eval (d_model=256, n_layers=4, n_heads=8).", file=sys.stderr)
+            if run_args.dataset in ("ptb_val", "ptb_test"):
+                if run_args.d_model is None: run_args.d_model = 256
+                if run_args.n_layers is None: run_args.n_layers = 4
+                if run_args.n_heads is None: run_args.n_heads = 8
+                print("[PTB] Using --normal model defaults for eval (d_model=256, n_layers=4, n_heads=8).", file=sys.stderr)
+            if run_args.dataset in ("wikitext_sp_val", "wikitext_sp_test", "ptb_sp_val", "ptb_sp_test", "shiftmix_val", "shiftmix_test"):
+                if run_args.d_model is None: run_args.d_model = 256
+                if run_args.n_layers is None: run_args.n_layers = 4
+                if run_args.n_heads is None: run_args.n_heads = 8
+                print("[Shift] Using --normal model defaults for eval (d_model=256, n_layers=4, n_heads=8).", file=sys.stderr)
+            if run_args.dataset in ("opportunity_val", "opportunity_test", "opportunity_shifted_val", "opportunity_shifted_test", "synthetic_shifted_val", "synthetic_shifted_test"):
+                if run_args.d_model is None: run_args.d_model = 256
+                if run_args.n_layers is None: run_args.n_layers = 4
+                if run_args.n_heads is None: run_args.n_heads = 8
+                print("[Shifted] Using --normal model defaults for eval (d_model=256, n_layers=4, n_heads=8).", file=sys.stderr)
     
     if args.normal:
         # Suite Mode
@@ -684,11 +1285,16 @@ if __name__ == '__main__':
         
         models = ['standard', 'precision']
         # (filename, friendly_name, data_dir_override or None)
-        datasets = [
-            ('val', 'val.bin', None, 'Normal'),
-            ('test_shifted', 'test_shifted.bin', None, 'Shifted'),
-            ('test_random_injected', 'test_random_injected.bin', None, 'Random Injected')
-        ]
+        if args.dataset in ("opportunity_val", "opportunity_test", "opportunity_shifted_val", "opportunity_shifted_test", "synthetic_shifted_val", "synthetic_shifted_test"):
+            datasets = [
+                (args.dataset, None, None, "Shifted")
+            ]
+        else:
+            datasets = [
+                ('val', 'val.bin', None, 'Normal'),
+                ('test_shifted', 'test_shifted.bin', None, 'Shifted'),
+                ('test_random_injected', 'test_random_injected.bin', None, 'Random Injected')
+            ]
         
         results = []
         import copy
@@ -717,8 +1323,11 @@ if __name__ == '__main__':
                 # So we just set run_args.dataset = ds_key and let evaluate reuse logic if we move it?
                 # OR we manually set data_file/data_dir here.
                 
-                run_args.data_file = ds_file
-                # data_dir remains default unless overridden
+                if ds_file is not None:
+                    run_args.data_file = ds_file
+                if ds_dir is not None:
+                    run_args.data_dir = ds_dir
+                _apply_dataset_map(run_args)
                 
                 # Call evaluate
                 print(f"evaluating {model_type} on {ds_name}...")
@@ -756,19 +1365,7 @@ if __name__ == '__main__':
         
         # Original resolve logic (it was outside evaluate, so we must keep it here for single run)
         if args.dataset:
-            dataset_map = {
-                "val": ("val.bin", None),
-                "test_shifted": ("test_shifted.bin", None),
-                "test_noise": ("test_noise.bin", None),
-                "test_recursive": ("test_recursive.bin", None),
-                "test_associative": ("test_associative.bin", None),
-                "arc2": ("val.bin", str(paths.DATA_DIR / "arc2")),
-            }
-            if args.dataset in dataset_map:
-                data_file, data_dir = dataset_map[args.dataset]
-                args.data_file = data_file
-                if data_dir is not None:
-                    args.data_dir = data_dir
+            _apply_dataset_map(args)
 
         if args.model_type == 'standard':
             if args.d_model is None:
@@ -784,13 +1381,13 @@ if __name__ == '__main__':
                 args.n_layers = StandardPlusConfig.n_layers
             if args.n_heads is None:
                 args.n_heads = StandardPlusConfig.n_heads
-        elif args.model_type == 'precision':
+        elif args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
             if args.d_model is None:
-                args.d_model = PPConfig.d_model
+                args.d_model = PPConfig_Internal.d_model
             if args.n_layers is None:
-                args.n_layers = PPConfig.n_layers
+                args.n_layers = PPConfig_Internal.n_layers
             if args.n_heads is None:
-                args.n_heads = PPConfig.n_heads
+                args.n_heads = PPConfig_Internal.n_heads
 
         res = evaluate(args)
         
