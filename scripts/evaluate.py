@@ -1,6 +1,8 @@
 import os
 import sys
 import warnings
+import hashlib
+import datetime
 warnings.filterwarnings("ignore")
 import torch
 import torch.nn as nn
@@ -214,6 +216,34 @@ def _safe_roc_auc_score(labels, scores):
         return float(roc_auc_score(labels, scores))
     except Exception:
         return float("nan")
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def _parse_thresholds(raw: str) -> list[float]:
+    if not raw:
+        return []
+    out = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        out.append(float(item))
+    return out
+
+def _label_dataset_alias(args) -> str:
+    if args.dataset == "test_shifted":
+        return "paper_synthetic_shifted"
+    if args.dataset in ("synthetic_shifted_val", "synthetic_shifted_test"):
+        return "synthetic_shifted_tokens"
+    if args.dataset is not None:
+        return args.dataset
+    data_dir_label = os.path.basename(os.path.normpath(args.data_dir))
+    return f"{data_dir_label}:{args.data_file}"
 
 
 def _maestro_bin_to_velocity(bin_idx, bins):
@@ -540,6 +570,24 @@ def evaluate(args):
     if not os.path.exists(ckpt_path):
         print(json.dumps({"error": f"Checkpoint not found: {ckpt_path}"}))
         return
+    ckpt_sha256 = _sha256_file(ckpt_path)
+    baseline_hash_match = None
+    baseline_hash_expected = None
+    if args.baseline_manifest is not None and os.path.exists(args.baseline_manifest):
+        try:
+            with open(args.baseline_manifest, "r", encoding="utf-8-sig") as f:
+                manifest = json.load(f)
+            entry = manifest.get("checkpoints", {}).get(ckpt_path)
+            if isinstance(entry, dict):
+                baseline_hash_expected = entry.get("sha256")
+            elif isinstance(entry, str):
+                baseline_hash_expected = entry
+            if baseline_hash_expected is not None:
+                baseline_hash_match = (baseline_hash_expected == ckpt_sha256)
+                if not baseline_hash_match:
+                    print(f"[Eval] Warning: checkpoint hash mismatch for {ckpt_path}.", file=sys.stderr)
+        except Exception as exc:
+            print(f"[Eval] Warning: failed to read baseline manifest ({exc}).", file=sys.stderr)
     raw_state = torch.load(ckpt_path, map_location="cpu")
     state = normalize_state_dict(raw_state)
     if not getattr(args, "_vocab_size_user", False):
@@ -614,6 +662,57 @@ def evaluate(args):
         if hasattr(cfg, "gate_fuse_mode") and run_args.pp_gate_fuse_mode is not None:
             cfg.gate_fuse_mode = run_args.pp_gate_fuse_mode
 
+    def _apply_energy_overrides(cfg, run_args):
+        if run_args.energy_cross_layer_disagree or run_args.energy_state_transition_pred or run_args.energy_attention_retrieval_anomaly:
+            raise ValueError("Requested energy source not implemented yet.")
+        if run_args.energy_internal_mismatch and run_args.energy_token_nll_dev:
+            raise ValueError("energy_internal_mismatch and energy_token_nll_dev are mutually exclusive.")
+        if run_args.energy_token_nll_dev:
+            cfg.use_delta_e = True
+            cfg.delta_e_mode = "nll_diff"
+        if run_args.energy_internal_mismatch:
+            cfg.use_delta_e = False
+        if run_args.energy_norm is not None:
+            cfg.energy_norm = run_args.energy_norm
+            cfg.energy_norm_lam = run_args.energy_norm_lam
+            cfg.energy_norm_eps = run_args.energy_norm_eps
+        if run_args.energy_clip is not None:
+            cfg.energy_clip = run_args.energy_clip
+        if run_args.energy_context_baseline != "off":
+            raise ValueError("energy_context_baseline not implemented yet.")
+        if run_args.energy_persistence_filters != "off":
+            cfg.energy_persistence_filters = run_args.energy_persistence_filters
+            cfg.energy_persistence_lam = run_args.energy_persistence_lam
+        if run_args.energy_mix not in ("none", "linear"):
+            raise ValueError("energy_mix mode not implemented yet.")
+        if run_args.router_inputs or run_args.router_temperature != 1.0 or run_args.router_hysteresis != "off" or run_args.router_min_dwell_steps != 0:
+            raise ValueError("Router options not implemented yet.")
+        if run_args.ctrl_target != "K_only" or run_args.ctrl_policy != "single_mode":
+            raise ValueError("Control target/policy options not implemented yet.")
+        if run_args.ctrl_gate_injection != "indirect_R_only":
+            if hasattr(cfg, "gate_fuse_mode"):
+                if run_args.ctrl_gate_injection == "direct_K":
+                    cfg.gate_fuse_mode = "k"
+                elif run_args.ctrl_gate_injection == "both":
+                    cfg.gate_fuse_mode = "fusion"
+        if run_args.ctrl_sublayer_select != "off":
+            if run_args.ctrl_sublayer_select == "per_sublayer" and hasattr(cfg, "per_sublayer_hybrid_e"):
+                cfg.per_sublayer_hybrid_e = True
+            else:
+                raise ValueError("ctrl_sublayer_select option not implemented for this model.")
+        if run_args.ctrl_update_saturation != "off":
+            raise ValueError("ctrl_update_saturation not implemented yet.")
+        if run_args.ctrl_K_slew_limit is not None:
+            cfg.ctrl_K_slew_limit = run_args.ctrl_K_slew_limit
+        if run_args.ctrl_K_bounds is not None:
+            parts = [p.strip() for p in run_args.ctrl_K_bounds.split(",")]
+            if len(parts) != 2:
+                raise ValueError("ctrl_K_bounds must be 'min,max'")
+            cfg.ctrl_K_min = float(parts[0])
+            cfg.ctrl_K_max = float(parts[1])
+        if run_args.ctrl_warmup_steps:
+            cfg.ctrl_warmup_steps = int(run_args.ctrl_warmup_steps)
+
     # Helper to load correct config
     def get_model(model_type, vocab_size, max_seq_len, n_layers, n_heads, d_model, use_normal_precision, run_args):
         if model_type == 'standard':
@@ -639,6 +738,7 @@ def evaluate(args):
                 n_layers=n_layers, n_heads=n_heads, d_model=d_model,
             )
             _apply_pp_overrides(config, run_args)
+            _apply_energy_overrides(config, run_args)
             return PPTransformerLM(config)
         elif model_type == 'precision_token':
             from src.models.precision_transformer_token_gate import PPTransformerLMTokenGate, PPTokenGateConfig
@@ -648,6 +748,7 @@ def evaluate(args):
             )
             _apply_pp_overrides(config, run_args)
             _apply_pp_gate_overrides(config, run_args)
+            _apply_energy_overrides(config, run_args)
             return PPTransformerLMTokenGate(config)
         elif model_type == 'precision_hybrid':
             from src.models.precision_transformer_hybrid_gate import PPTransformerLMHybridGate, PPHybridGateConfig
@@ -657,6 +758,7 @@ def evaluate(args):
             )
             _apply_pp_overrides(config, run_args)
             _apply_pp_gate_overrides(config, run_args)
+            _apply_energy_overrides(config, run_args)
             return PPTransformerLMHybridGate(config)
         return None
 
@@ -741,6 +843,9 @@ def evaluate(args):
     if not os.path.exists(data_path):
         print(json.dumps({"error": f"Data file not found: {data_path}"}))
         return
+    dataset_alias = _label_dataset_alias(args)
+    if dataset_alias in ("paper_synthetic_shifted", "synthetic_shifted_tokens"):
+        print(f"[Eval] Dataset alias pinned: {dataset_alias} ({data_path})", file=sys.stderr)
         
     data = np.memmap(data_path, dtype=np.uint16, mode='r')
 
@@ -774,6 +879,8 @@ def evaluate(args):
     all_R = [] # R (Precision only)
     all_P = [] # P (Precision only)
     all_K = [] # K (Precision only)
+    all_G = [] # Gate (Precision only, if available)
+    all_mode = [] # Router mode timeline if present
     
     all_labels = []
     all_mask = []
@@ -894,12 +1001,23 @@ def evaluate(args):
                 # Get P and K (needed for UEC and Gain Ratio)
                 P_val = aux.get('layer0_attn_P', torch.zeros_like(loss_t)).cpu().numpy().flatten()
                 K_val = aux.get('layer0_attn_K', torch.zeros_like(loss_t)).cpu().numpy().flatten()
+                G_val = aux.get('layer0_G', torch.zeros_like(loss_t)).cpu().numpy().flatten()
                 
                 all_signal_uncertainty.append(z2)
                 all_signal_change.append(c_val)
                 all_R.append(R_val)
                 all_P.append(P_val)
                 all_K.append(K_val)
+                all_G.append(G_val)
+                mode_val = aux.get('layer0_router_mode', aux.get('router_mode', aux.get('layer0_mode')))
+                if mode_val is not None:
+                    if torch.is_tensor(mode_val):
+                        all_mode.append(mode_val.detach().cpu().numpy().flatten())
+                    else:
+                        try:
+                            all_mode.append(np.array(mode_val).flatten())
+                        except Exception:
+                            pass
             else:
                 # Standard Signals (Entropy baseline)
                 ent = aux.get('entropy', torch.zeros_like(loss_t)).cpu().numpy().flatten()
@@ -951,6 +1069,8 @@ def evaluate(args):
     full_R = np.concatenate(all_R) if all_R else np.array([])
     full_P = np.concatenate(all_P) if all_P else np.array([])
     full_K = np.concatenate(all_K) if all_K else np.array([])
+    full_G = np.concatenate(all_G) if all_G else np.array([])
+    full_mode = np.concatenate(all_mode) if all_mode else np.array([])
     
     if len(full_K) > 0:
         mean_k = float(full_K.mean())
@@ -1146,10 +1266,95 @@ def evaluate(args):
     if args.force_r is not None:
         r_noise_ratio = 1.0
 
+    trigger_thresholds = _parse_thresholds(args.trigger_thresholds)
+    trigger_rates = {}
+    if full_K.size > 0 and trigger_thresholds:
+        for thr in trigger_thresholds:
+            trigger_rates[str(thr)] = float((full_K > thr).mean())
+
+    def _lead_lag_corr(x, y, lag_max):
+        if x.size == 0 or y.size == 0:
+            return {"best_lag": None, "best_corr": float("nan")}
+        best_corr = float("nan")
+        best_lag = None
+        for lag in range(-lag_max, lag_max + 1):
+            if lag < 0:
+                xs = x[-lag:]
+                ys = y[:xs.shape[0]]
+            elif lag > 0:
+                xs = x[:-lag]
+                ys = y[lag:]
+            else:
+                xs = x
+                ys = y
+            if xs.shape[0] < 3:
+                continue
+            corr = float(np.corrcoef(xs, ys)[0, 1])
+            if best_lag is None or (not np.isnan(corr) and (np.isnan(best_corr) or corr > best_corr)):
+                best_corr = corr
+                best_lag = lag
+        return {"best_lag": best_lag, "best_corr": best_corr}
+
+    alignment = {}
+    if args.log_alignment:
+        for name, arr in {
+            "z2_or_entropy": full_unc,
+            "c_or_entropy": full_chg,
+            "K": full_K,
+            "G": full_G,
+        }.items():
+            if arr.size == 0:
+                continue
+            rho, _ = _safe_spearmanr(arr, full_nll) if full_nll.size > 0 else (float("nan"), None)
+            alignment[name] = {
+                "spearman": float(rho) if rho is not None else float("nan"),
+            }
+            alignment[name].update(_lead_lag_corr(arr, full_nll, args.lag_max))
+
+    histograms = {}
+    if args.log_energy_hist:
+        def _hist(arr):
+            if arr.size == 0:
+                return None
+            counts, edges = np.histogram(arr, bins=50)
+            return {"edges": edges.tolist(), "counts": counts.tolist()}
+        histograms["nll"] = _hist(full_nll)
+        histograms["z2_or_entropy"] = _hist(full_unc)
+        histograms["c_or_entropy"] = _hist(full_chg)
+        histograms["K"] = _hist(full_K)
+        histograms["R"] = _hist(full_R)
+        histograms["G"] = _hist(full_G)
+
+    trace_snippets = {}
+    if args.log_traces:
+        def _slice(arr):
+            if arr.size == 0:
+                return []
+            stride = max(1, int(args.trace_stride))
+            max_len = max(1, int(args.trace_max))
+            return arr[::stride][:max_len].tolist()
+        trace_snippets = {
+            "nll": _slice(full_nll),
+            "z2_or_entropy": _slice(full_unc),
+            "c_or_entropy": _slice(full_chg),
+            "K": _slice(full_K),
+            "G": _slice(full_G),
+        }
+
+    mode_timeline = None
+    if args.log_mode and full_mode.size > 0:
+        mode_timeline = full_mode[:max(1, args.trace_max)].tolist()
+
     # JSON Output for the runner to capture
     results = {
         "model_type": args.model_type,
         "dataset": args.data_file,
+        "dataset_alias": dataset_alias,
+        "data_path": data_path,
+        "checkpoint_path": ckpt_path,
+        "checkpoint_sha256": ckpt_sha256,
+        "baseline_hash_expected": baseline_hash_expected,
+        "baseline_hash_match": baseline_hash_match,
         "loss": avg_loss,
         "perplexity": perplexity,
         "loss_start": float(loss_start),
@@ -1161,7 +1366,8 @@ def evaluate(args):
         "acf_z2": float(acf),
         "mean_k": float(mean_k),
         "mean_R": float(mean_R),
-        "r_noise_ratio": float(r_noise_ratio)
+        "r_noise_ratio": float(r_noise_ratio),
+        "trigger_rates": trigger_rates if trigger_rates else None,
     }
     if change_stats is not None:
         results["change_stats"] = change_stats
@@ -1177,6 +1383,32 @@ def evaluate(args):
                 print(f"[Maestro] Wrote plot to {plot_path}", file=sys.stderr)
         except Exception as exc:
             print(f"[Maestro] Sample generation failed: {exc}", file=sys.stderr)
+
+    if args.log_dir is not None:
+        os.makedirs(args.log_dir, exist_ok=True)
+        run_tag = args.run_tag or datetime.datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        diag_name = f"diag_{run_tag}_{args.model_type}_{dataset_alias}.json"
+        diag_path = os.path.join(args.log_dir, diag_name)
+        diag = {
+            "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+            "model_type": args.model_type,
+            "dataset_alias": dataset_alias,
+            "data_path": data_path,
+            "checkpoint_path": ckpt_path,
+            "checkpoint_sha256": ckpt_sha256,
+            "baseline_hash_expected": baseline_hash_expected,
+            "baseline_hash_match": baseline_hash_match,
+            "metrics": results,
+            "trigger_rates": trigger_rates,
+            "alignment": alignment if alignment else None,
+            "histograms": histograms if histograms else None,
+            "trace_snippets": trace_snippets if trace_snippets else None,
+            "mode_timeline": mode_timeline,
+            "args": vars(args),
+        }
+        with open(diag_path, "w", encoding="utf-8") as f:
+            json.dump(diag, f, indent=2)
+        results["diagnostics_path"] = diag_path
     
     return results
 
@@ -1237,6 +1469,42 @@ if __name__ == '__main__':
     parser.add_argument('--pp_hybrid_one_pass_proxy', action='store_true', help="Hybrid: one-pass token proxy (anchored head).")
     parser.add_argument('--pp_hybrid_two_pass_align', action='store_true', help="Hybrid: align NLL proxy with controlled pass (extra pass).")
     parser.add_argument('--pp_gate_fuse_mode', type=str, default=None, choices=['none', 'k', 'fusion'], help="PP: apply gate directly to K/fusion (default none).")
+    parser.add_argument('--energy_internal_mismatch', action='store_true', help="Energy source: internal mismatch (default).")
+    parser.add_argument('--energy_token_nll_dev', action='store_true', help="Energy source: token NLL deviation.")
+    parser.add_argument('--energy_cross_layer_disagree', action='store_true', help="Energy source: cross-layer disagreement (not implemented).")
+    parser.add_argument('--energy_state_transition_pred', action='store_true', help="Energy source: state-transition prediction error (not implemented).")
+    parser.add_argument('--energy_attention_retrieval_anomaly', action='store_true', help="Energy source: attention retrieval anomaly (not implemented).")
+    parser.add_argument('--energy_norm', type=str, default='none', choices=['none', 'ema_zscore', 'robust_mad'], help="Energy normalization mode.")
+    parser.add_argument('--energy_norm_lam', type=float, default=0.05, help="EMA lambda for energy normalization.")
+    parser.add_argument('--energy_norm_eps', type=float, default=1e-6, help="Epsilon for energy normalization.")
+    parser.add_argument('--energy_clip', type=float, default=None, help="Energy clip (<=1 percentile, >1 absolute).")
+    parser.add_argument('--energy_context_baseline', type=str, default='off', choices=['off', 'token_type_bucket', 'position_bucket', 'local_entropy_bucket'], help="Energy context baseline (not implemented).")
+    parser.add_argument('--energy_persistence_filters', type=str, default='off', choices=['off', 'fast_slow'], help="Energy persistence filters.")
+    parser.add_argument('--energy_persistence_lam', type=float, default=0.05, help="EMA lambda for persistence filters.")
+    parser.add_argument('--energy_mix', type=str, default='none', choices=['none', 'linear', 'gated', 'router_softmax'], help="Energy mixing mode (hybrid only, partial).")
+    parser.add_argument('--router_inputs', type=str, default=None, help="Router inputs list (not implemented).")
+    parser.add_argument('--router_temperature', type=float, default=1.0, help="Router temperature (not implemented).")
+    parser.add_argument('--router_hysteresis', type=str, default='off', choices=['off', 'on'], help="Router hysteresis (not implemented).")
+    parser.add_argument('--router_min_dwell_steps', type=int, default=0, help="Router min dwell steps (not implemented).")
+    parser.add_argument('--ctrl_target', type=str, default='K_only', choices=['K_only', 'R_only', 'K_and_R'], help="Control target (not implemented).")
+    parser.add_argument('--ctrl_policy', type=str, default='single_mode', choices=['single_mode', 'noise_vs_volatility'], help="Control policy (not implemented).")
+    parser.add_argument('--ctrl_gate_injection', type=str, default='indirect_R_only', choices=['indirect_R_only', 'direct_K', 'both'], help="Control gate injection.")
+    parser.add_argument('--ctrl_sublayer_select', type=str, default='off', choices=['off', 'attn_only', 'mlp_only', 'per_sublayer'], help="Control sublayer select (hybrid only, partial).")
+    parser.add_argument('--ctrl_K_slew_limit', type=float, default=None, help="Max per-token change in K.")
+    parser.add_argument('--ctrl_K_bounds', type=str, default=None, help="Clamp K to min,max.")
+    parser.add_argument('--ctrl_update_saturation', type=str, default='off', choices=['off', 'on'], help="Control update saturation (not implemented).")
+    parser.add_argument('--ctrl_warmup_steps', type=int, default=0, help="Warmup steps before adaptation.")
+    parser.add_argument('--log_dir', type=str, default=None, help="Optional directory to write diagnostics JSON.")
+    parser.add_argument('--run_tag', type=str, default=None, help="Tag for diagnostics filenames.")
+    parser.add_argument('--log_traces', action='store_true', help="Log trace snippets (z2, c, K, NLL, G).")
+    parser.add_argument('--log_energy_hist', action='store_true', help="Log histogram stats for energy proxies.")
+    parser.add_argument('--log_alignment', action='store_true', help="Log proxy-to-NLL alignment and lead/lag stats.")
+    parser.add_argument('--log_mode', action='store_true', help="Log router mode timeline if present in aux.")
+    parser.add_argument('--trigger_thresholds', type=str, default="0.1,0.3,0.5,0.7,0.9", help="Comma list of K thresholds for trigger rates.")
+    parser.add_argument('--lag_max', type=int, default=5, help="Max lag for lead/lag correlation diagnostics.")
+    parser.add_argument('--trace_max', type=int, default=2048, help="Max tokens to store for trace snippets.")
+    parser.add_argument('--trace_stride', type=int, default=1, help="Stride for trace snippets.")
+    parser.add_argument('--baseline_manifest', type=str, default=None, help="Optional baseline manifest JSON to verify checkpoint hashes.")
     
     # === NEW: Relational Learning System ===
     

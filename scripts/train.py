@@ -854,6 +854,57 @@ def train(args):
             cfg.two_pass_nll_alignment = True
         if hasattr(cfg, "gate_fuse_mode") and run_args.pp_gate_fuse_mode is not None:
             cfg.gate_fuse_mode = run_args.pp_gate_fuse_mode
+
+    def _apply_energy_overrides(cfg, run_args):
+        if run_args.energy_cross_layer_disagree or run_args.energy_state_transition_pred or run_args.energy_attention_retrieval_anomaly:
+            raise ValueError("Requested energy source not implemented yet.")
+        if run_args.energy_internal_mismatch and run_args.energy_token_nll_dev:
+            raise ValueError("energy_internal_mismatch and energy_token_nll_dev are mutually exclusive.")
+        if run_args.energy_token_nll_dev:
+            cfg.use_delta_e = True
+            cfg.delta_e_mode = "nll_diff"
+        if run_args.energy_internal_mismatch:
+            cfg.use_delta_e = False
+        if run_args.energy_norm is not None:
+            cfg.energy_norm = run_args.energy_norm
+            cfg.energy_norm_lam = run_args.energy_norm_lam
+            cfg.energy_norm_eps = run_args.energy_norm_eps
+        if run_args.energy_clip is not None:
+            cfg.energy_clip = run_args.energy_clip
+        if run_args.energy_context_baseline != "off":
+            raise ValueError("energy_context_baseline not implemented yet.")
+        if run_args.energy_persistence_filters != "off":
+            cfg.energy_persistence_filters = run_args.energy_persistence_filters
+            cfg.energy_persistence_lam = run_args.energy_persistence_lam
+        if run_args.energy_mix not in ("none", "linear"):
+            raise ValueError("energy_mix mode not implemented yet.")
+        if run_args.router_inputs or run_args.router_temperature != 1.0 or run_args.router_hysteresis != "off" or run_args.router_min_dwell_steps != 0:
+            raise ValueError("Router options not implemented yet.")
+        if run_args.ctrl_target != "K_only" or run_args.ctrl_policy != "single_mode":
+            raise ValueError("Control target/policy options not implemented yet.")
+        if run_args.ctrl_gate_injection != "indirect_R_only":
+            if hasattr(cfg, "gate_fuse_mode"):
+                if run_args.ctrl_gate_injection == "direct_K":
+                    cfg.gate_fuse_mode = "k"
+                elif run_args.ctrl_gate_injection == "both":
+                    cfg.gate_fuse_mode = "fusion"
+        if run_args.ctrl_sublayer_select != "off":
+            if run_args.ctrl_sublayer_select == "per_sublayer" and hasattr(cfg, "per_sublayer_hybrid_e"):
+                cfg.per_sublayer_hybrid_e = True
+            else:
+                raise ValueError("ctrl_sublayer_select option not implemented for this model.")
+        if run_args.ctrl_update_saturation != "off":
+            raise ValueError("ctrl_update_saturation not implemented yet.")
+        if run_args.ctrl_K_slew_limit is not None:
+            cfg.ctrl_K_slew_limit = run_args.ctrl_K_slew_limit
+        if run_args.ctrl_K_bounds is not None:
+            parts = [p.strip() for p in run_args.ctrl_K_bounds.split(",")]
+            if len(parts) != 2:
+                raise ValueError("ctrl_K_bounds must be 'min,max'")
+            cfg.ctrl_K_min = float(parts[0])
+            cfg.ctrl_K_max = float(parts[1])
+        if run_args.ctrl_warmup_steps:
+            cfg.ctrl_warmup_steps = int(run_args.ctrl_warmup_steps)
     
     if args.model_type == 'standard':
         config = StandardConfig(
@@ -876,6 +927,7 @@ def train(args):
             vocab_size=vocab_size, max_seq_len=block_size,
             n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
         )
+        _apply_energy_overrides(config, args)
         model = PPTransformerLM(config)
     elif args.model_type == 'precision_token':
         config = PPTokenGateConfig(
@@ -883,6 +935,7 @@ def train(args):
             n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
         )
         _apply_pp_gate_overrides(config, args)
+        _apply_energy_overrides(config, args)
         model = PPTransformerLMTokenGate(config)
     elif args.model_type == 'precision_hybrid':
         config = PPHybridGateConfig(
@@ -890,6 +943,7 @@ def train(args):
             n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
         )
         _apply_pp_gate_overrides(config, args)
+        _apply_energy_overrides(config, args)
         model = PPTransformerLMHybridGate(config)
     else:
         raise ValueError("Unknown model type")
@@ -1184,6 +1238,31 @@ if __name__ == '__main__':
     parser.add_argument('--pp_hybrid_one_pass_proxy', action='store_true', help="Hybrid: one-pass token proxy (anchored head).")
     parser.add_argument('--pp_hybrid_two_pass_align', action='store_true', help="Hybrid: align NLL proxy with controlled pass (extra pass).")
     parser.add_argument('--pp_gate_fuse_mode', type=str, default=None, choices=['none', 'k', 'fusion'], help="PP: apply gate directly to K/fusion (default none).")
+    parser.add_argument('--energy_internal_mismatch', action='store_true', help="Energy source: internal mismatch (default).")
+    parser.add_argument('--energy_token_nll_dev', action='store_true', help="Energy source: token NLL deviation.")
+    parser.add_argument('--energy_cross_layer_disagree', action='store_true', help="Energy source: cross-layer disagreement (not implemented).")
+    parser.add_argument('--energy_state_transition_pred', action='store_true', help="Energy source: state-transition prediction error (not implemented).")
+    parser.add_argument('--energy_attention_retrieval_anomaly', action='store_true', help="Energy source: attention retrieval anomaly (not implemented).")
+    parser.add_argument('--energy_norm', type=str, default='none', choices=['none', 'ema_zscore', 'robust_mad'], help="Energy normalization mode.")
+    parser.add_argument('--energy_norm_lam', type=float, default=0.05, help="EMA lambda for energy normalization.")
+    parser.add_argument('--energy_norm_eps', type=float, default=1e-6, help="Epsilon for energy normalization.")
+    parser.add_argument('--energy_clip', type=float, default=None, help="Energy clip (<=1 percentile, >1 absolute).")
+    parser.add_argument('--energy_context_baseline', type=str, default='off', choices=['off', 'token_type_bucket', 'position_bucket', 'local_entropy_bucket'], help="Energy context baseline (not implemented).")
+    parser.add_argument('--energy_persistence_filters', type=str, default='off', choices=['off', 'fast_slow'], help="Energy persistence filters.")
+    parser.add_argument('--energy_persistence_lam', type=float, default=0.05, help="EMA lambda for persistence filters.")
+    parser.add_argument('--energy_mix', type=str, default='none', choices=['none', 'linear', 'gated', 'router_softmax'], help="Energy mixing mode (hybrid only, partial).")
+    parser.add_argument('--router_inputs', type=str, default=None, help="Router inputs list (not implemented).")
+    parser.add_argument('--router_temperature', type=float, default=1.0, help="Router temperature (not implemented).")
+    parser.add_argument('--router_hysteresis', type=str, default='off', choices=['off', 'on'], help="Router hysteresis (not implemented).")
+    parser.add_argument('--router_min_dwell_steps', type=int, default=0, help="Router min dwell steps (not implemented).")
+    parser.add_argument('--ctrl_target', type=str, default='K_only', choices=['K_only', 'R_only', 'K_and_R'], help="Control target (not implemented).")
+    parser.add_argument('--ctrl_policy', type=str, default='single_mode', choices=['single_mode', 'noise_vs_volatility'], help="Control policy (not implemented).")
+    parser.add_argument('--ctrl_gate_injection', type=str, default='indirect_R_only', choices=['indirect_R_only', 'direct_K', 'both'], help="Control gate injection.")
+    parser.add_argument('--ctrl_sublayer_select', type=str, default='off', choices=['off', 'attn_only', 'mlp_only', 'per_sublayer'], help="Control sublayer select (hybrid only, partial).")
+    parser.add_argument('--ctrl_K_slew_limit', type=float, default=None, help="Max per-token change in K.")
+    parser.add_argument('--ctrl_K_bounds', type=str, default=None, help="Clamp K to min,max.")
+    parser.add_argument('--ctrl_update_saturation', type=str, default='off', choices=['off', 'on'], help="Control update saturation (not implemented).")
+    parser.add_argument('--ctrl_warmup_steps', type=int, default=0, help="Warmup steps before adaptation.")
     
     # === NEW: Relational Learning System ===
     

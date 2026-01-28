@@ -100,6 +100,19 @@ class PPConfig:
     delta_e_scale: float = 1.0
     # Optional: apply gate directly to fusion/K for immediate trust modulation
     gate_fuse_mode: str = "none"  # none | k | fusion
+    # Energy calibration options (off by default)
+    energy_norm: str = "none"  # none | ema_zscore | robust_mad
+    energy_norm_lam: float = 0.05
+    energy_norm_eps: float = 1e-6
+    energy_clip: Optional[float] = None  # <=1 => percentile, >1 => absolute cap
+    energy_context_baseline: str = "off"  # off | token_type_bucket | position_bucket | local_entropy_bucket
+    energy_persistence_filters: str = "off"  # off | fast_slow
+    energy_persistence_lam: float = 0.05
+    # Control safety constraints
+    ctrl_K_slew_limit: Optional[float] = None
+    ctrl_K_min: Optional[float] = None
+    ctrl_K_max: Optional[float] = None
+    ctrl_warmup_steps: int = 0
 
 def _clamp_log(x: torch.Tensor, min_log: float, max_log: float) -> torch.Tensor:
     x = torch.clamp(x, min=1e-12)
@@ -345,6 +358,37 @@ class PPBlock(nn.Module):
             e = e_int
             hyb_int_scale_mean = None
             hyb_token_scale_mean = None
+        if self.cfg.energy_context_baseline != "off":
+            raise ValueError(f"energy_context_baseline={self.cfg.energy_context_baseline} not implemented")
+        if self.cfg.energy_persistence_filters == "fast_slow":
+            slow = _causal_ema_scan(e, self.cfg.energy_persistence_lam)
+            e = torch.abs(e - slow)
+        elif self.cfg.energy_persistence_filters != "off":
+            raise ValueError(f"energy_persistence_filters={self.cfg.energy_persistence_filters} not implemented")
+
+        if self.cfg.energy_norm == "ema_zscore":
+            mean = _causal_ema_scan(e, self.cfg.energy_norm_lam)
+            mean2 = _causal_ema_scan(e * e, self.cfg.energy_norm_lam)
+            var = torch.clamp(mean2 - mean * mean, min=self.cfg.energy_norm_eps)
+            e = (e - mean) / torch.sqrt(var)
+        elif self.cfg.energy_norm == "robust_mad":
+            med = e.median(dim=1, keepdim=True).values
+            mad = (e - med).abs().median(dim=1, keepdim=True).values
+            e = (e - med) / (mad + self.cfg.energy_norm_eps)
+        elif self.cfg.energy_norm != "none":
+            raise ValueError(f"energy_norm={self.cfg.energy_norm} not implemented")
+
+        if self.cfg.energy_clip is not None:
+            clip = float(self.cfg.energy_clip)
+            if clip <= 1.0:
+                try:
+                    q = torch.quantile(e, clip, dim=1, keepdim=True)
+                    e = torch.clamp(e, min=0.0, max=q)
+                except Exception:
+                    e = torch.clamp(e, min=0.0)
+            else:
+                e = torch.clamp(e, min=0.0, max=clip)
+
         phi = (u * u).mean(dim=-1, keepdim=True)              # [B,T,1]
 
         if self.cfg.detach_gates:
@@ -378,6 +422,27 @@ class PPBlock(nn.Module):
         )
 
         K_apply = K_seq.detach() if self.cfg.detach_gates else K_seq
+        if self.cfg.ctrl_K_slew_limit is not None:
+            delta = float(self.cfg.ctrl_K_slew_limit)
+            if delta > 0:
+                B, T, _ = K_apply.shape
+                limited = torch.zeros_like(K_apply)
+                prev = K_apply[:, 0:1, :]
+                limited[:, 0:1, :] = prev
+                for t in range(1, T):
+                    cur = K_apply[:, t:t+1, :]
+                    prev = torch.clamp(cur, prev - delta, prev + delta)
+                    limited[:, t:t+1, :] = prev
+                K_apply = limited
+        if self.cfg.ctrl_K_min is not None or self.cfg.ctrl_K_max is not None:
+            kmin = self.cfg.ctrl_K_min if self.cfg.ctrl_K_min is not None else 0.0
+            kmax = self.cfg.ctrl_K_max if self.cfg.ctrl_K_max is not None else 1.0
+            K_apply = torch.clamp(K_apply, min=kmin, max=kmax)
+        if self.cfg.ctrl_warmup_steps > 0:
+            warm = min(int(self.cfg.ctrl_warmup_steps), K_apply.shape[1])
+            if warm > 0:
+                K_apply = K_apply.clone()
+                K_apply[:, :warm, :] = 0.0
         if self.cfg.gate_fuse_mode != "none":
             G_apply = G_seq.detach() if self.cfg.detach_gates else G_seq
             if self.cfg.gate_fuse_mode == "k":
@@ -647,6 +712,13 @@ class PPTransformerLM(nn.Module):
             if return_full_states and return_aux:
                 # store full sequences for downstream metrics (AUC, Spearman, ratios)
                 aux_out[f"layer{li}_delta"] = delta_seq.detach()
+                aux_out[f"layer{li}_G"] = G_seq.detach()
+                if delta_e_seq is not None:
+                    aux_out[f"layer{li}_delta_e"] = delta_e_seq.detach()
+                if delta_attn is not None:
+                    aux_out[f"layer{li}_delta_e_attn"] = delta_attn.detach()
+                if delta_mlp is not None:
+                    aux_out[f"layer{li}_delta_e_mlp"] = delta_mlp.detach()
                 for k, v in aux.items():
                     if k.startswith("attn_") or k.startswith("mlp_"):
                         if isinstance(v, torch.Tensor) and v.dim() == 3:
