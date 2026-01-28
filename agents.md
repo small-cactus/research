@@ -2,7 +2,7 @@ Rules:
 
 Follow NEXT_STEPS.md for your tasks, stay on track. If you get lost, read the notes files for context.
 
-Read notes5.md for the current state of the project. The rest of the notes files are for reference only.
+Read notes5.md for the current state of the project. Treat notes5.md as secondary rules to this file. The rest of the notes files are for reference only.
 
 Feel free to inspect the codebase, but do not modify any files unless you need to, in order to complete a research task or fix a bug.
 
