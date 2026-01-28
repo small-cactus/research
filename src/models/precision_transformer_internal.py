@@ -98,6 +98,8 @@ class PPConfig:
     # Optional: transform delta into error energy
     delta_e_mode: str = "raw"  # raw | abs_diff | sq_diff | entropy | nll_diff
     delta_e_scale: float = 1.0
+    # Optional: apply gate directly to fusion/K for immediate trust modulation
+    gate_fuse_mode: str = "none"  # none | k | fusion
 
 def _clamp_log(x: torch.Tensor, min_log: float, max_log: float) -> torch.Tensor:
     x = torch.clamp(x, min=1e-12)
@@ -299,10 +301,50 @@ class PPBlock(nn.Module):
         delta_e_seq: Optional[torch.Tensor] = None,  # [B,T,1]
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         eps = u - u_hat
-        if self.cfg.use_delta_e and delta_e_seq is not None:
+        e_int = (eps * eps).mean(dim=-1, keepdim=True)            # [B,T,1]
+
+        hyb_mix = getattr(self.cfg, "hybrid_mix_internal", False) and delta_e_seq is not None
+        if hyb_mix:
+            token_e = delta_e_seq
+            if getattr(self.cfg, "hybrid_decouple_gate_energy", False):
+                token_e = None
+            mode = getattr(self.cfg, "hybrid_norm_mode", "none")
+            eps_norm = getattr(self.cfg, "hybrid_norm_eps", self.cfg.min_var)
+            lam = getattr(self.cfg, "hybrid_norm_lam", self.cfg.lam_delta)
+
+            def _norm_channel(x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+                if mode == "mean":
+                    scale = x.mean(dim=1, keepdim=True)
+                elif mode == "median":
+                    scale = x.median(dim=1, keepdim=True).values
+                elif mode == "ema":
+                    scale = _causal_ema_scan(x, lam)
+                else:
+                    return x, None
+                return x / (scale + eps_norm), scale
+
+            e_int_norm, e_int_scale = _norm_channel(e_int)
+            if token_e is not None:
+                token_norm, token_scale = _norm_channel(token_e)
+            else:
+                token_norm, token_scale = None, None
+
+            w_int = getattr(self.cfg, "hybrid_w_internal", 0.5)
+            w_tok = getattr(self.cfg, "hybrid_w_token", 0.5)
+            if token_norm is None or w_tok == 0.0:
+                e = e_int_norm
+            else:
+                e = (w_int * e_int_norm + w_tok * token_norm)
+            hyb_int_scale_mean = e_int_scale.mean().detach() if e_int_scale is not None else None
+            hyb_token_scale_mean = token_scale.mean().detach() if token_scale is not None else None
+        elif self.cfg.use_delta_e and delta_e_seq is not None:
             e = delta_e_seq
+            hyb_int_scale_mean = None
+            hyb_token_scale_mean = None
         else:
-            e = (eps * eps).mean(dim=-1, keepdim=True)            # [B,T,1]
+            e = e_int
+            hyb_int_scale_mean = None
+            hyb_token_scale_mean = None
         phi = (u * u).mean(dim=-1, keepdim=True)              # [B,T,1]
 
         if self.cfg.detach_gates:
@@ -336,11 +378,22 @@ class PPBlock(nn.Module):
         )
 
         K_apply = K_seq.detach() if self.cfg.detach_gates else K_seq
-        u_fused = u_hat + K_apply * (u - u_hat)
+        if self.cfg.gate_fuse_mode != "none":
+            G_apply = G_seq.detach() if self.cfg.detach_gates else G_seq
+            if self.cfg.gate_fuse_mode == "k":
+                K_apply = K_apply * G_apply
+                u_fused = u_hat + K_apply * (u - u_hat)
+            elif self.cfg.gate_fuse_mode == "fusion":
+                u_fused = u_hat + K_apply * (u - u_hat) * G_apply
+            else:
+                u_fused = u_hat + K_apply * (u - u_hat)
+        else:
+            u_fused = u_hat + K_apply * (u - u_hat)
         s_new = s + u_fused
 
         aux = {
             "e_mean": e.mean().detach(),
+            "e_int_mean": e_int.mean().detach(),
             "phi_mean": phi.mean().detach(),
             "z2_mean": z2_seq.mean().detach(),
             "K_mean": K_seq.mean().detach(),
@@ -352,9 +405,14 @@ class PPBlock(nn.Module):
             "V_mean": V_seq.mean().detach(),
             "E_mean": E_seq.mean().detach(),
         }
+        if hyb_int_scale_mean is not None:
+            aux["hybrid_internal_scale_mean"] = hyb_int_scale_mean
+        if hyb_token_scale_mean is not None:
+            aux["hybrid_token_scale_mean"] = hyb_token_scale_mean
 
         aux_full = {
             "e": e.detach(),
+            "e_int": e_int.detach(),
             "phi": phi.detach(),
             "z2": z2_seq.detach(),
             "K": K_seq.detach(),
@@ -374,6 +432,8 @@ class PPBlock(nn.Module):
         s: torch.Tensor,                 # [B,T,D]
         G_seq: torch.Tensor,             # [B,T,1]
         delta_e_seq: Optional[torch.Tensor] = None,
+        delta_e_attn: Optional[torch.Tensor] = None,
+        delta_e_mlp: Optional[torch.Tensor] = None,
         return_full_states: bool = False
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         B, T, _ = s.shape
@@ -395,7 +455,8 @@ class PPBlock(nn.Module):
             "E": torch.full((B, 1, 1), float(self.cfg.E0), device=device, dtype=dtype),
         }
 
-        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_attn, delta_e_seq=delta_e_seq)
+        attn_delta = delta_e_attn if delta_e_attn is not None else delta_e_seq
+        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_attn, delta_e_seq=attn_delta)
         aux_all.update({f"attn_{k}": v for k, v in aux.items()})
         if return_full_states:
             for k, v in aux_full.items():
@@ -414,7 +475,8 @@ class PPBlock(nn.Module):
             "E": torch.full((B, 1, 1), float(self.cfg.E0), device=device, dtype=dtype),
         }
 
-        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_mlp, delta_e_seq=delta_e_seq)
+        mlp_delta = delta_e_mlp if delta_e_mlp is not None else delta_e_seq
+        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_mlp, delta_e_seq=mlp_delta)
         aux_all.update({f"mlp_{k}": v for k, v in aux.items()})
         if return_full_states:
             for k, v in aux_full.items():
@@ -524,6 +586,10 @@ class PPTransformerLM(nn.Module):
         B, T = idx.shape
         if T > self.cfg.max_seq_len:
             raise ValueError(f"T={T} > max_seq_len={self.cfg.max_seq_len}")
+        if isinstance(gate_override, (list, tuple)) and len(gate_override) != len(self.blocks):
+            raise ValueError("gate_override length must match number of layers")
+        if isinstance(delta_e_override, (list, tuple)) and len(delta_e_override) != len(self.blocks):
+            raise ValueError("delta_e_override length must match number of layers")
 
         pos = torch.arange(0, T, device=idx.device).unsqueeze(0)
         s = self.tok_emb(idx) + self.pos_emb(pos)
@@ -534,14 +600,40 @@ class PPTransformerLM(nn.Module):
         state_out = []
         for li, blk in enumerate(self.blocks):
             # Anchored gate computed from current state (multi-timescale, low-latency channel)
-            if gate_override is not None and delta_e_override is not None:
-                G_seq = gate_override
-                delta_seq = delta_e_override
-                delta_e_seq = delta_e_override
+            layer_gate = gate_override[li] if isinstance(gate_override, (list, tuple)) else gate_override
+            layer_delta = delta_e_override[li] if isinstance(delta_e_override, (list, tuple)) else delta_e_override
+            need_auto = (layer_gate is None) or (layer_delta is None)
+            if need_auto:
+                G_auto, delta_seq, delta_e_auto = self._anchored_gate_G(s, idx)
             else:
-                G_seq, delta_seq, delta_e_seq = self._anchored_gate_G(s, idx)
+                G_auto, delta_seq, delta_e_auto = None, None, None
+
+            G_seq = G_auto if layer_gate is None else layer_gate
+            delta_e_seq = None
+            delta_attn = None
+            delta_mlp = None
+            if layer_delta is None:
+                delta_e_seq = delta_e_auto
+            elif isinstance(layer_delta, dict):
+                delta_attn = layer_delta.get("attn")
+                delta_mlp = layer_delta.get("mlp")
+            else:
+                delta_e_seq = layer_delta
+
+            if delta_seq is None:
+                if delta_e_seq is not None:
+                    delta_seq = delta_e_seq
+                else:
+                    delta_seq = torch.zeros((B, T, 1), device=s.device, dtype=s.dtype)
             
-            s, aux = blk(s, G_seq, delta_e_seq=delta_e_seq, return_full_states=return_full_states)
+            s, aux = blk(
+                s,
+                G_seq,
+                delta_e_seq=delta_e_seq,
+                delta_e_attn=delta_attn,
+                delta_e_mlp=delta_mlp,
+                return_full_states=return_full_states,
+            )
 
             if return_aux:
                 aux_out[f"layer{li}_delta_mean"] = delta_seq.mean().detach()

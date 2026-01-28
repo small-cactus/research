@@ -593,6 +593,26 @@ def evaluate(args):
             cfg.w_internal = run_args.pp_hybrid_w_internal
         if hasattr(cfg, "w_token") and run_args.pp_hybrid_w_token is not None:
             cfg.w_token = run_args.pp_hybrid_w_token
+        if hasattr(cfg, "use_true_internal_e") and run_args.pp_hybrid_true_internal:
+            cfg.use_true_internal_e = True
+        if hasattr(cfg, "per_layer_internal_e") and run_args.pp_hybrid_per_layer_internal:
+            cfg.per_layer_internal_e = True
+        if hasattr(cfg, "per_sublayer_hybrid_e") and run_args.pp_hybrid_per_sublayer:
+            cfg.per_sublayer_hybrid_e = True
+        if hasattr(cfg, "decouple_gate_energy") and run_args.pp_hybrid_decouple_gate_energy:
+            cfg.decouple_gate_energy = True
+        if hasattr(cfg, "hybrid_norm_mode") and run_args.pp_hybrid_norm_mode is not None:
+            cfg.hybrid_norm_mode = run_args.pp_hybrid_norm_mode
+        if hasattr(cfg, "hybrid_norm_lam") and run_args.pp_hybrid_norm_lam is not None:
+            cfg.hybrid_norm_lam = run_args.pp_hybrid_norm_lam
+        if hasattr(cfg, "hybrid_norm_eps") and run_args.pp_hybrid_norm_eps is not None:
+            cfg.hybrid_norm_eps = run_args.pp_hybrid_norm_eps
+        if hasattr(cfg, "one_pass_token_proxy") and run_args.pp_hybrid_one_pass_proxy:
+            cfg.one_pass_token_proxy = True
+        if hasattr(cfg, "two_pass_nll_alignment") and run_args.pp_hybrid_two_pass_align:
+            cfg.two_pass_nll_alignment = True
+        if hasattr(cfg, "gate_fuse_mode") and run_args.pp_gate_fuse_mode is not None:
+            cfg.gate_fuse_mode = run_args.pp_gate_fuse_mode
 
     # Helper to load correct config
     def get_model(model_type, vocab_size, max_seq_len, n_layers, n_heads, d_model, use_normal_precision, run_args):
@@ -1207,6 +1227,16 @@ if __name__ == '__main__':
     parser.add_argument('--pp_nll_delta_e_scale', type=float, default=None, help="Token-gate delta-e scale for precision_token/precision_hybrid.")
     parser.add_argument('--pp_hybrid_w_internal', type=float, default=None, help="Hybrid gate weight for internal error.")
     parser.add_argument('--pp_hybrid_w_token', type=float, default=None, help="Hybrid gate weight for token error.")
+    parser.add_argument('--pp_hybrid_true_internal', action='store_true', help="Hybrid: use true internal mismatch energy (e_int) for internal channel.")
+    parser.add_argument('--pp_hybrid_per_layer_internal', action='store_true', help="Hybrid: use per-layer internal energy instead of layer0 reuse.")
+    parser.add_argument('--pp_hybrid_per_sublayer', action='store_true', help="Hybrid: use per-sublayer internal energy (attn vs mlp).")
+    parser.add_argument('--pp_hybrid_decouple_gate_energy', action='store_true', help="Hybrid: use token surprise only for gate (no token energy).")
+    parser.add_argument('--pp_hybrid_norm_mode', type=str, default=None, choices=['none', 'mean', 'median', 'ema'], help="Hybrid: normalization mode for internal/token channels.")
+    parser.add_argument('--pp_hybrid_norm_lam', type=float, default=None, help="Hybrid: EMA rate for normalization (if mode=ema).")
+    parser.add_argument('--pp_hybrid_norm_eps', type=float, default=None, help="Hybrid: epsilon for normalization.")
+    parser.add_argument('--pp_hybrid_one_pass_proxy', action='store_true', help="Hybrid: one-pass token proxy (anchored head).")
+    parser.add_argument('--pp_hybrid_two_pass_align', action='store_true', help="Hybrid: align NLL proxy with controlled pass (extra pass).")
+    parser.add_argument('--pp_gate_fuse_mode', type=str, default=None, choices=['none', 'k', 'fusion'], help="PP: apply gate directly to K/fusion (default none).")
     
     # === NEW: Relational Learning System ===
     
