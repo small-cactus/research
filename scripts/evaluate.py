@@ -599,6 +599,15 @@ def evaluate(args):
         if ckpt_vocab is not None and ckpt_vocab != args.vocab_size:
             print(f"[Eval] Overriding vocab_size={args.vocab_size} with checkpoint vocab_size={ckpt_vocab}.", file=sys.stderr)
             args.vocab_size = ckpt_vocab
+    if args.model_type == "precision_hybrid":
+        has_td = any(k.startswith("td_module.") for k in state.keys())
+        has_router = any(k.startswith("router.") for k in state.keys())
+        if has_td and not args.td_enabled:
+            args.td_enabled = True
+            print("[Eval] Auto-enabled --td_enabled from checkpoint state.", file=sys.stderr)
+        if has_router and not args.td_router_on:
+            args.td_router_on = True
+            print("[Eval] Auto-enabled --td_router_on from checkpoint state.", file=sys.stderr)
 
     def _apply_pp_overrides(cfg, run_args):
         # Apply tuned defaults for Opportunity if requested
@@ -661,6 +670,101 @@ def evaluate(args):
             cfg.two_pass_nll_alignment = True
         if hasattr(cfg, "gate_fuse_mode") and run_args.pp_gate_fuse_mode is not None:
             cfg.gate_fuse_mode = run_args.pp_gate_fuse_mode
+        if hasattr(cfg, "td_enabled") and (run_args.td_enabled or run_args.td_router_on):
+            cfg.td_enabled = True
+        if hasattr(cfg, "td_variant") and run_args.td_variant is not None:
+            cfg.td_variant = run_args.td_variant
+        if hasattr(cfg, "td_router_on") and run_args.td_router_on:
+            cfg.td_router_on = True
+        if hasattr(cfg, "w_high") and run_args.pp_hybrid_w_high is not None:
+            cfg.w_high = run_args.pp_hybrid_w_high
+        if hasattr(cfg, "td_proj_dim") and run_args.td_proj_dim is not None:
+            cfg.td_proj_dim = run_args.td_proj_dim
+        if hasattr(cfg, "td_event_dim") and run_args.td_event_dim is not None:
+            cfg.td_event_dim = run_args.td_event_dim
+        if hasattr(cfg, "td_k_step") and run_args.td_k_step is not None:
+            cfg.td_k_step = run_args.td_k_step
+        if hasattr(cfg, "td_tau_s") and run_args.td_tau_s is not None:
+            cfg.td_tau_s = run_args.td_tau_s
+        if hasattr(cfg, "td_tau_td") and run_args.td_tau_td is not None:
+            cfg.td_tau_td = run_args.td_tau_td
+        if hasattr(cfg, "td_baseline_lam") and run_args.td_baseline_lam is not None:
+            cfg.td_baseline_lam = run_args.td_baseline_lam
+        if hasattr(cfg, "td_a") and run_args.td_a is not None:
+            cfg.td_a = run_args.td_a
+        if hasattr(cfg, "td_b") and run_args.td_b is not None:
+            cfg.td_b = run_args.td_b
+        if hasattr(cfg, "td_w1") and run_args.td_w1 is not None:
+            cfg.td_w1 = run_args.td_w1
+        if hasattr(cfg, "td_w2") and run_args.td_w2 is not None:
+            cfg.td_w2 = run_args.td_w2
+        if hasattr(cfg, "td_w4") and run_args.td_w4 is not None:
+            cfg.td_w4 = run_args.td_w4
+        if hasattr(cfg, "td_mlp_hidden") and run_args.td_mlp_hidden is not None:
+            cfg.td_mlp_hidden = run_args.td_mlp_hidden
+        if hasattr(cfg, "td_regime_temp") and run_args.td_regime_temp is not None:
+            cfg.td_regime_temp = run_args.td_regime_temp
+        if hasattr(cfg, "td_cp_target_rate") and run_args.td_cp_target_rate is not None:
+            cfg.td_cp_target_rate = run_args.td_cp_target_rate
+        if hasattr(cfg, "td_loss_w_usage") and run_args.td_loss_w_usage is not None:
+            cfg.td_loss_w_usage = run_args.td_loss_w_usage
+        if hasattr(cfg, "td_loss_w_conf") and run_args.td_loss_w_conf is not None:
+            cfg.td_loss_w_conf = run_args.td_loss_w_conf
+        if hasattr(cfg, "td_loss_w_skill") and run_args.td_loss_w_skill is not None:
+            cfg.td_loss_w_skill = run_args.td_loss_w_skill
+        if hasattr(cfg, "td_loss_w_cp") and run_args.td_loss_w_cp is not None:
+            cfg.td_loss_w_cp = run_args.td_loss_w_cp
+        if hasattr(cfg, "td_skill_margin") and run_args.td_skill_margin is not None:
+            cfg.td_skill_margin = run_args.td_skill_margin
+        if hasattr(cfg, "td_skill_gamma") and run_args.td_skill_gamma is not None:
+            cfg.td_skill_gamma = run_args.td_skill_gamma
+        if hasattr(cfg, "td_w_cp") and run_args.td_w_cp is not None:
+            cfg.td_w_cp = run_args.td_w_cp
+        if hasattr(cfg, "td_detach_h") and run_args.td_no_detach_h:
+            cfg.td_detach_h = False
+        if hasattr(cfg, "td_loss_w_pred"):
+            if run_args.td_loss_w_pred is not None:
+                cfg.td_loss_w_pred = run_args.td_loss_w_pred
+            elif run_args.td_loss_w_mhp is not None:
+                cfg.td_loss_w_pred = run_args.td_loss_w_mhp
+        if hasattr(cfg, "td_loss_w_mhp") and run_args.td_loss_w_mhp is not None:
+            cfg.td_loss_w_mhp = run_args.td_loss_w_mhp
+        if hasattr(cfg, "td_loss_w_stability") and run_args.td_loss_w_stability is not None:
+            cfg.td_loss_w_stability = run_args.td_loss_w_stability
+        if hasattr(cfg, "td_loss_w_ebs") and run_args.td_loss_w_ebs is not None:
+            cfg.td_loss_w_ebs = run_args.td_loss_w_ebs
+        if hasattr(cfg, "td_loss_min_events") and run_args.td_loss_min_events is not None:
+            cfg.td_loss_min_events = run_args.td_loss_min_events
+        if hasattr(cfg, "td_pred_logvar_min") and run_args.td_pred_logvar_min is not None:
+            cfg.td_pred_logvar_min = run_args.td_pred_logvar_min
+        if hasattr(cfg, "td_pred_logvar_max") and run_args.td_pred_logvar_max is not None:
+            cfg.td_pred_logvar_max = run_args.td_pred_logvar_max
+        if hasattr(cfg, "td_scale") and run_args.td_scale is not None:
+            cfg.td_scale = run_args.td_scale
+        if hasattr(cfg, "td_norm_mode") and run_args.td_norm_mode is not None:
+            cfg.td_norm_mode = run_args.td_norm_mode
+        if hasattr(cfg, "td_norm_lam") and run_args.td_norm_lam is not None:
+            cfg.td_norm_lam = run_args.td_norm_lam
+        if hasattr(cfg, "td_norm_eps") and run_args.td_norm_eps is not None:
+            cfg.td_norm_eps = run_args.td_norm_eps
+        if hasattr(cfg, "td_router_hidden") and run_args.td_router_hidden is not None:
+            cfg.td_router_hidden = run_args.td_router_hidden
+        if hasattr(cfg, "td_router_temperature") and run_args.router_temperature is not None:
+            cfg.td_router_temperature = run_args.router_temperature
+        if hasattr(cfg, "router_token_guard_on") and run_args.router_token_guard_on:
+            cfg.router_token_guard_on = True
+        if hasattr(cfg, "router_token_guard_lam") and run_args.router_token_guard_lam is not None:
+            cfg.router_token_guard_lam = run_args.router_token_guard_lam
+        if hasattr(cfg, "router_token_guard_k") and run_args.router_token_guard_k is not None:
+            cfg.router_token_guard_k = run_args.router_token_guard_k
+        if hasattr(cfg, "router_token_guard_offset") and run_args.router_token_guard_offset is not None:
+            cfg.router_token_guard_offset = run_args.router_token_guard_offset
+        if hasattr(cfg, "router_token_guard_internal_w") and run_args.router_token_guard_internal_w is not None:
+            cfg.router_token_guard_internal_w = run_args.router_token_guard_internal_w
+        if hasattr(cfg, "router_token_guard_cp_w") and run_args.router_token_guard_cp_w is not None:
+            cfg.router_token_guard_cp_w = run_args.router_token_guard_cp_w
+        if hasattr(cfg, "router_token_guard_td_w") and run_args.router_token_guard_td_w is not None:
+            cfg.router_token_guard_td_w = run_args.router_token_guard_td_w
 
     def _apply_energy_overrides(cfg, run_args):
         if run_args.energy_cross_layer_disagree or run_args.energy_state_transition_pred or run_args.energy_attention_retrieval_anomaly:
@@ -683,10 +787,15 @@ def evaluate(args):
         if run_args.energy_persistence_filters != "off":
             cfg.energy_persistence_filters = run_args.energy_persistence_filters
             cfg.energy_persistence_lam = run_args.energy_persistence_lam
-        if run_args.energy_mix not in ("none", "linear"):
+        if run_args.energy_mix not in ("none", "linear", "router_softmax"):
             raise ValueError("energy_mix mode not implemented yet.")
-        if run_args.router_inputs or run_args.router_temperature != 1.0 or run_args.router_hysteresis != "off" or run_args.router_min_dwell_steps != 0:
-            raise ValueError("Router options not implemented yet.")
+        if run_args.energy_mix == "router_softmax" and hasattr(cfg, "td_router_on"):
+            cfg.td_router_on = True
+            cfg.td_enabled = True
+        if run_args.router_inputs:
+            raise ValueError("router_inputs not implemented yet.")
+        if run_args.router_hysteresis != "off" or run_args.router_min_dwell_steps != 0:
+            raise ValueError("router_hysteresis/min_dwell not implemented yet.")
         if run_args.ctrl_target != "K_only" or run_args.ctrl_policy != "single_mode":
             raise ValueError("Control target/policy options not implemented yet.")
         if run_args.ctrl_gate_injection != "indirect_R_only":
@@ -881,6 +990,17 @@ def evaluate(args):
     all_K = [] # K (Precision only)
     all_G = [] # Gate (Precision only, if available)
     all_mode = [] # Router mode timeline if present
+    all_td = []
+    all_ebs = []
+    all_mhp = []
+    all_pred_h1 = []
+    all_pred_h2 = []
+    all_pred_h4 = []
+    all_qent = []
+    all_td_cp = []
+    all_w_low = []
+    all_w_high = []
+    all_w_tok = []
     
     all_labels = []
     all_mask = []
@@ -1009,6 +1129,39 @@ def evaluate(args):
                 all_P.append(P_val)
                 all_K.append(K_val)
                 all_G.append(G_val)
+                td_val = aux.get('td')
+                ebs_val = aux.get('td_ebs')
+                mhp_val = aux.get('td_mhp')
+                pred_h1_val = aux.get('td_pred_nll_h1')
+                pred_h2_val = aux.get('td_pred_nll_h2')
+                pred_h4_val = aux.get('td_pred_nll_h4')
+                qent_val = aux.get('td_q_entropy')
+                cp_val = aux.get('td_cp_prob')
+                if td_val is not None:
+                    all_td.append(td_val.detach().cpu().numpy().flatten())
+                if ebs_val is not None:
+                    all_ebs.append(ebs_val.detach().cpu().numpy().flatten())
+                if mhp_val is not None:
+                    all_mhp.append(mhp_val.detach().cpu().numpy().flatten())
+                if pred_h1_val is not None:
+                    all_pred_h1.append(pred_h1_val.detach().cpu().numpy().flatten())
+                if pred_h2_val is not None:
+                    all_pred_h2.append(pred_h2_val.detach().cpu().numpy().flatten())
+                if pred_h4_val is not None:
+                    all_pred_h4.append(pred_h4_val.detach().cpu().numpy().flatten())
+                if qent_val is not None:
+                    all_qent.append(qent_val.detach().cpu().numpy().flatten())
+                if cp_val is not None:
+                    all_td_cp.append(cp_val.detach().cpu().numpy().flatten())
+                w_low = aux.get('router_w_low')
+                w_high = aux.get('router_w_high')
+                w_tok = aux.get('router_w_tok')
+                if w_low is not None:
+                    all_w_low.append(w_low.detach().cpu().numpy().flatten())
+                if w_high is not None:
+                    all_w_high.append(w_high.detach().cpu().numpy().flatten())
+                if w_tok is not None:
+                    all_w_tok.append(w_tok.detach().cpu().numpy().flatten())
                 mode_val = aux.get('layer0_router_mode', aux.get('router_mode', aux.get('layer0_mode')))
                 if mode_val is not None:
                     if torch.is_tensor(mode_val):
@@ -1056,6 +1209,8 @@ def evaluate(args):
     
     # Advanced Metrics Calculation
     auc_c = 0.0
+    auc_td = 0.0
+    auc_td_cp = 0.0
     spearman_rho = 0.0
     uec = 0.0
     acf = 0.0
@@ -1071,6 +1226,18 @@ def evaluate(args):
     full_K = np.concatenate(all_K) if all_K else np.array([])
     full_G = np.concatenate(all_G) if all_G else np.array([])
     full_mode = np.concatenate(all_mode) if all_mode else np.array([])
+    full_td = np.concatenate(all_td) if all_td else np.array([])
+    full_ebs = np.concatenate(all_ebs) if all_ebs else np.array([])
+    full_mhp = np.concatenate(all_mhp) if all_mhp else np.array([])
+    full_pred_h1 = np.concatenate(all_pred_h1) if all_pred_h1 else np.array([])
+    full_pred_h2 = np.concatenate(all_pred_h2) if all_pred_h2 else np.array([])
+    full_pred_h4 = np.concatenate(all_pred_h4) if all_pred_h4 else np.array([])
+    full_qent = np.concatenate(all_qent) if all_qent else np.array([])
+    full_td_cp = np.concatenate(all_td_cp) if all_td_cp else np.array([])
+    full_w_low = np.concatenate(all_w_low) if all_w_low else np.array([])
+    full_w_high = np.concatenate(all_w_high) if all_w_high else np.array([])
+    full_w_tok = np.concatenate(all_w_tok) if all_w_tok else np.array([])
+    full_labels_all = np.concatenate(all_labels) if all_labels else np.array([])
     
     if len(full_K) > 0:
         mean_k = float(full_K.mean())
@@ -1113,6 +1280,12 @@ def evaluate(args):
                 auc_c = _safe_roc_auc_score(full_labels, full_chg)
             except:
                 auc_c = 0.5
+            if full_td.size > 0:
+                min_len_td = min(len(full_labels), len(full_td))
+                auc_td = _safe_roc_auc_score(full_labels[:min_len_td], full_td[:min_len_td])
+            if full_td_cp.size > 0:
+                min_len_cp = min(len(full_labels), len(full_td_cp))
+                auc_td_cp = _safe_roc_auc_score(full_labels[:min_len_cp], full_td_cp[:min_len_cp])
 
     # Change-point diagnostics (print around 0->1 boundaries)
     change_stats = None
@@ -1167,15 +1340,19 @@ def evaluate(args):
                 c_val = np.concatenate(all_signal_change) if all_signal_change else np.array([])
                 K_val = np.concatenate(all_K) if all_K else np.array([])
                 R_val = np.concatenate(all_R) if all_R else np.array([])
+                td_sig = np.concatenate(all_td) if all_td else np.array([])
+                cp_sig = np.concatenate(all_td_cp) if all_td_cp else np.array([])
 
                 min_len2 = min_len
-                for arr in (z2, c_val, K_val, R_val):
+                for arr in (z2, c_val, K_val, R_val, td_sig, cp_sig):
                     if arr.size > 0:
                         min_len2 = min(min_len2, arr.size)
                 z2 = z2[:min_len2] if z2.size > 0 else z2
                 c_val = c_val[:min_len2] if c_val.size > 0 else c_val
                 K_val = K_val[:min_len2] if K_val.size > 0 else K_val
                 R_val = R_val[:min_len2] if R_val.size > 0 else R_val
+                td_sig = td_sig[:min_len2] if td_sig.size > 0 else td_sig
+                cp_sig = cp_sig[:min_len2] if cp_sig.size > 0 else cp_sig
                 change_idx2 = change_idx[change_idx < min_len2]
 
                 def _agg(arr):
@@ -1192,6 +1369,8 @@ def evaluate(args):
                 c_pre, c_at, c_post = _agg(c_val) if c_val.size > 0 else (float("nan"),) * 3
                 K_pre, K_at, K_post = _agg(K_val) if K_val.size > 0 else (float("nan"),) * 3
                 R_pre, R_at, R_post = _agg(R_val) if R_val.size > 0 else (float("nan"),) * 3
+                td_pre, td_at, td_post = _agg(td_sig) if td_sig.size > 0 else (float("nan"),) * 3
+                cp_pre, cp_at, cp_post = _agg(cp_sig) if cp_sig.size > 0 else (float("nan"),) * 3
                 if change_stats is not None:
                     change_stats.update({
                         "z2_pre": float(z2_pre),
@@ -1206,6 +1385,12 @@ def evaluate(args):
                         "R_pre": float(R_pre),
                         "R_at": float(R_at),
                         "R_post": float(R_post),
+                        "td_pre": float(td_pre),
+                        "td_at": float(td_at),
+                        "td_post": float(td_post),
+                        "td_cp_pre": float(cp_pre),
+                        "td_cp_at": float(cp_at),
+                        "td_cp_post": float(cp_post),
                     })
 
                 print(
@@ -1214,7 +1399,9 @@ def evaluate(args):
                     f"z2 {z2_pre:.3f}/{z2_at:.3f}/{z2_post:.3f} | "
                     f"c {c_pre:.3f}/{c_at:.3f}/{c_post:.3f} | "
                     f"K {K_pre:.3f}/{K_at:.3f}/{K_post:.3f} | "
-                    f"R {R_pre:.3f}/{R_at:.3f}/{R_post:.3f}",
+                    f"R {R_pre:.3f}/{R_at:.3f}/{R_post:.3f} | "
+                    f"TD {td_pre:.3f}/{td_at:.3f}/{td_post:.3f} | "
+                    f"CP {cp_pre:.3f}/{cp_at:.3f}/{cp_post:.3f}",
                     file=sys.stderr
                 )
             else:
@@ -1302,6 +1489,17 @@ def evaluate(args):
             "c_or_entropy": full_chg,
             "K": full_K,
             "G": full_G,
+            "TD": full_td,
+            "EBS": full_ebs,
+            "MHP": full_mhp,
+            "pred_nll_h1": full_pred_h1,
+            "pred_nll_h2": full_pred_h2,
+            "pred_nll_h4": full_pred_h4,
+            "q_entropy": full_qent,
+            "td_cp_prob": full_td_cp,
+            "router_w_low": full_w_low,
+            "router_w_high": full_w_high,
+            "router_w_tok": full_w_tok,
         }.items():
             if arr.size == 0:
                 continue
@@ -1323,6 +1521,17 @@ def evaluate(args):
         histograms["c_or_entropy"] = _hist(full_chg)
         histograms["K"] = _hist(full_K)
         histograms["R"] = _hist(full_R)
+        histograms["TD"] = _hist(full_td)
+        histograms["EBS"] = _hist(full_ebs)
+        histograms["MHP"] = _hist(full_mhp)
+        histograms["pred_nll_h1"] = _hist(full_pred_h1)
+        histograms["pred_nll_h2"] = _hist(full_pred_h2)
+        histograms["pred_nll_h4"] = _hist(full_pred_h4)
+        histograms["q_entropy"] = _hist(full_qent)
+        histograms["td_cp_prob"] = _hist(full_td_cp)
+        histograms["router_w_low"] = _hist(full_w_low)
+        histograms["router_w_high"] = _hist(full_w_high)
+        histograms["router_w_tok"] = _hist(full_w_tok)
         histograms["G"] = _hist(full_G)
 
     trace_snippets = {}
@@ -1339,7 +1548,20 @@ def evaluate(args):
             "c_or_entropy": _slice(full_chg),
             "K": _slice(full_K),
             "G": _slice(full_G),
+            "TD": _slice(full_td),
+            "EBS": _slice(full_ebs),
+            "MHP": _slice(full_mhp),
+            "pred_nll_h1": _slice(full_pred_h1),
+            "pred_nll_h2": _slice(full_pred_h2),
+            "pred_nll_h4": _slice(full_pred_h4),
+            "q_entropy": _slice(full_qent),
+            "td_cp_prob": _slice(full_td_cp),
+            "router_w_low": _slice(full_w_low),
+            "router_w_high": _slice(full_w_high),
+            "router_w_tok": _slice(full_w_tok),
         }
+        if full_labels_all.size > 0:
+            trace_snippets["labels"] = _slice(full_labels_all)
 
     mode_timeline = None
     if args.log_mode and full_mode.size > 0:
@@ -1361,6 +1583,8 @@ def evaluate(args):
         "loss_end": float(loss_end),
         "adaptation_delta": float(adaptation_delta),
         "auc_c": float(auc_c),
+        "auc_td": float(auc_td),
+        "auc_td_cp": float(auc_td_cp),
         "spearman_z2": float(spearman_rho),
         "uec": float(uec),
         "acf_z2": float(acf),
@@ -1368,6 +1592,19 @@ def evaluate(args):
         "mean_R": float(mean_R),
         "r_noise_ratio": float(r_noise_ratio),
         "trigger_rates": trigger_rates if trigger_rates else None,
+        "td_mean": float(full_td.mean()) if full_td.size > 0 else float("nan"),
+        "td_max": float(full_td.max()) if full_td.size > 0 else float("nan"),
+        "ebs_mean": float(full_ebs.mean()) if full_ebs.size > 0 else float("nan"),
+        "mhp_mean": float(full_mhp.mean()) if full_mhp.size > 0 else float("nan"),
+        "pred_nll_h1_mean": float(full_pred_h1.mean()) if full_pred_h1.size > 0 else float("nan"),
+        "pred_nll_h2_mean": float(full_pred_h2.mean()) if full_pred_h2.size > 0 else float("nan"),
+        "pred_nll_h4_mean": float(full_pred_h4.mean()) if full_pred_h4.size > 0 else float("nan"),
+        "q_entropy_mean": float(full_qent.mean()) if full_qent.size > 0 else float("nan"),
+        "td_cp_mean": float(full_td_cp.mean()) if full_td_cp.size > 0 else float("nan"),
+        "td_cp_max": float(full_td_cp.max()) if full_td_cp.size > 0 else float("nan"),
+        "router_w_low_mean": float(full_w_low.mean()) if full_w_low.size > 0 else float("nan"),
+        "router_w_high_mean": float(full_w_high.mean()) if full_w_high.size > 0 else float("nan"),
+        "router_w_tok_mean": float(full_w_tok.mean()) if full_w_tok.size > 0 else float("nan"),
     }
     if change_stats is not None:
         results["change_stats"] = change_stats
@@ -1427,7 +1664,7 @@ if __name__ == '__main__':
     parser.add_argument('--n_heads', type=int, default=None)
     # analysis_mode removed, always on
     
-    parser.add_argument('--dataset', type=str, choices=['val', 'test_shifted', 'test_noise', 'test_recursive', 'test_associative', 'arc2', 'maestro_val', 'maestro_test', 'wikitext_val', 'wikitext_test', 'ptb_val', 'ptb_test', 'wikitext_sp_val', 'wikitext_sp_test', 'ptb_sp_val', 'ptb_sp_test', 'shiftmix_val', 'shiftmix_test', 'opportunity_val', 'opportunity_test', 'opportunity_shifted_val', 'opportunity_shifted_test', 'synthetic_shifted_val', 'synthetic_shifted_test'], help="Short name for dataset")
+    parser.add_argument('--dataset', type=str, choices=['val', 'test_shifted', 'test_noise', 'test_recursive', 'test_associative', 'arc2', 'maestro_val', 'maestro_test', 'wikitext_val', 'wikitext_test', 'ptb_val', 'ptb_test', 'wikitext_sp_val', 'wikitext_sp_test', 'ptb_sp_val', 'ptb_sp_test', 'shiftmix_val', 'shiftmix_test', 'opportunity_val', 'opportunity_test', 'opportunity_shifted_val', 'opportunity_shifted_test', 'synthetic_shifted_val', 'synthetic_shifted_test', 'regime_hsmm_val', 'regime_hsmm_test'], help="Short name for dataset")
     parser.add_argument('--force_r', type=float, default=None, help="Manually override R (expected noise) to a fixed value, disabling updates.")
     parser.add_argument('--grad_updates', action='store_true', help="Enable gradient updates during inference (Test-Time Training).")
     parser.add_argument('--ttt_lr', type=float, default=0.05, help="Learning rate for test-time updates.")
@@ -1468,6 +1705,51 @@ if __name__ == '__main__':
     parser.add_argument('--pp_hybrid_norm_eps', type=float, default=None, help="Hybrid: epsilon for normalization.")
     parser.add_argument('--pp_hybrid_one_pass_proxy', action='store_true', help="Hybrid: one-pass token proxy (anchored head).")
     parser.add_argument('--pp_hybrid_two_pass_align', action='store_true', help="Hybrid: align NLL proxy with controlled pass (extra pass).")
+    parser.add_argument('--pp_hybrid_w_high', type=float, default=None, help="Hybrid: weight for high-level TD channel.")
+    parser.add_argument('--td_enabled', action='store_true', help="Enable trajectory doubt channel (hybrid only).")
+    parser.add_argument('--td_variant', type=str, default=None, choices=['legacy', 'regime_v2', 'sticky_hmm'], help="TD variant (legacy, regime_v2, or sticky_hmm).")
+    parser.add_argument('--td_router_on', action='store_true', help="Enable router over internal/token/TD (hybrid only).")
+    parser.add_argument('--td_proj_dim', type=int, default=None, help="TD: projection dimension.")
+    parser.add_argument('--td_event_dim', type=int, default=None, help="TD: event belief size.")
+    parser.add_argument('--td_k_step', type=int, default=None, help="TD: update every k tokens.")
+    parser.add_argument('--td_tau_s', type=float, default=None, help="TD: slow state EMA.")
+    parser.add_argument('--td_tau_td', type=float, default=None, help="TD: TD EMA.")
+    parser.add_argument('--td_baseline_lam', type=float, default=None, help="TD: baseline EMA.")
+    parser.add_argument('--td_a', type=float, default=None, help="TD: EBS weight.")
+    parser.add_argument('--td_b', type=float, default=None, help="TD: MHP weight.")
+    parser.add_argument('--td_w1', type=float, default=None, help="TD: horizon-1 weight.")
+    parser.add_argument('--td_w2', type=float, default=None, help="TD: horizon-2 weight.")
+    parser.add_argument('--td_w4', type=float, default=None, help="TD: horizon-4 weight.")
+    parser.add_argument('--td_mlp_hidden', type=int, default=None, help="TD: predictor hidden size.")
+    parser.add_argument('--td_regime_temp', type=float, default=None, help="TD(v2): regime softmax temperature.")
+    parser.add_argument('--td_cp_target_rate', type=float, default=None, help="TD(v2): target boundary/change rate.")
+    parser.add_argument('--td_loss_w_usage', type=float, default=None, help="TD(v2): usage/diversity loss weight.")
+    parser.add_argument('--td_loss_w_conf', type=float, default=None, help="TD(v2): confidence/entropy loss weight.")
+    parser.add_argument('--td_loss_w_skill', type=float, default=None, help="TD(v2): predictor-vs-naive skill loss weight.")
+    parser.add_argument('--td_loss_w_cp', type=float, default=None, help="TD(v2): boundary-rate regularization weight.")
+    parser.add_argument('--td_skill_margin', type=float, default=None, help="TD(v2): skill hinge margin.")
+    parser.add_argument('--td_skill_gamma', type=float, default=None, help="TD(v2): naive baseline scale in skill loss.")
+    parser.add_argument('--td_w_cp', type=float, default=None, help="TD(v2): boundary term weight in TD score.")
+    parser.add_argument('--td_no_detach_h', action='store_true', help="TD: do not detach residual stream.")
+    parser.add_argument('--td_loss_w_pred', type=float, default=None, help="TD: loss weight for causal predictive latent error.")
+    parser.add_argument('--td_loss_w_mhp', type=float, default=None, help="TD: deprecated alias for --td_loss_w_pred.")
+    parser.add_argument('--td_loss_w_stability', type=float, default=None, help="TD: loss weight for stability.")
+    parser.add_argument('--td_loss_w_ebs', type=float, default=None, help="TD: loss weight for event-belief predictability (EBS).")
+    parser.add_argument('--td_loss_min_events', type=int, default=None, help="TD: minimum events before loss.")
+    parser.add_argument('--td_pred_logvar_min', type=float, default=None, help="TD: minimum log-variance clamp for predictive loss.")
+    parser.add_argument('--td_pred_logvar_max', type=float, default=None, help="TD: maximum log-variance clamp for predictive loss.")
+    parser.add_argument('--td_scale', type=float, default=None, help="TD: scale before mixing.")
+    parser.add_argument('--td_norm_mode', type=str, default=None, choices=['none', 'mean', 'median', 'ema'], help="TD: normalization mode.")
+    parser.add_argument('--td_norm_lam', type=float, default=None, help="TD: normalization EMA lambda.")
+    parser.add_argument('--td_norm_eps', type=float, default=None, help="TD: normalization epsilon.")
+    parser.add_argument('--td_router_hidden', type=int, default=None, help="TD: router hidden size.")
+    parser.add_argument('--router_token_guard_on', action='store_true', help="Router: suppress token channel on unsupported token shocks.")
+    parser.add_argument('--router_token_guard_lam', type=float, default=None, help="Router guard: EMA lambda for token-shock baseline.")
+    parser.add_argument('--router_token_guard_k', type=float, default=None, help="Router guard: sigmoid slope.")
+    parser.add_argument('--router_token_guard_offset', type=float, default=None, help="Router guard: support margin before suppressing token channel.")
+    parser.add_argument('--router_token_guard_internal_w', type=float, default=None, help="Router guard: internal-support weight.")
+    parser.add_argument('--router_token_guard_cp_w', type=float, default=None, help="Router guard: change-probability support weight.")
+    parser.add_argument('--router_token_guard_td_w', type=float, default=None, help="Router guard: TD-support weight.")
     parser.add_argument('--pp_gate_fuse_mode', type=str, default=None, choices=['none', 'k', 'fusion'], help="PP: apply gate directly to K/fusion (default none).")
     parser.add_argument('--energy_internal_mismatch', action='store_true', help="Energy source: internal mismatch (default).")
     parser.add_argument('--energy_token_nll_dev', action='store_true', help="Energy source: token NLL deviation.")
@@ -1554,6 +1836,8 @@ if __name__ == '__main__':
             "opportunity_shifted_test": ("test.bin", str(paths.DATA_DIR / "realworld" / "opportunity_shifted_tokens"), None),
             "synthetic_shifted_val": ("val.bin", str(paths.DATA_DIR / "synthetic_shifted_tokens"), None),
             "synthetic_shifted_test": ("test.bin", str(paths.DATA_DIR / "synthetic_shifted_tokens"), None),
+            "regime_hsmm_val": ("val.bin", str(paths.DATA_DIR / "synthetic_regime_hsmm_tokens"), None),
+            "regime_hsmm_test": ("test.bin", str(paths.DATA_DIR / "synthetic_regime_hsmm_tokens"), None),
         }
 
         if run_args.dataset and run_args.dataset in dataset_map:
@@ -1589,7 +1873,7 @@ if __name__ == '__main__':
                 if run_args.n_layers is None: run_args.n_layers = 4
                 if run_args.n_heads is None: run_args.n_heads = 8
                 print("[Shift] Using --normal model defaults for eval (d_model=256, n_layers=4, n_heads=8).", file=sys.stderr)
-            if run_args.dataset in ("opportunity_val", "opportunity_test", "opportunity_shifted_val", "opportunity_shifted_test", "synthetic_shifted_val", "synthetic_shifted_test"):
+            if run_args.dataset in ("opportunity_val", "opportunity_test", "opportunity_shifted_val", "opportunity_shifted_test", "synthetic_shifted_val", "synthetic_shifted_test", "regime_hsmm_val", "regime_hsmm_test"):
                 if run_args.d_model is None: run_args.d_model = 256
                 if run_args.n_layers is None: run_args.n_layers = 4
                 if run_args.n_heads is None: run_args.n_heads = 8

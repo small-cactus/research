@@ -1,39 +1,31 @@
-# NEXT_STEPS.md
+﻿# NEXT_STEPS.md
 
-This file now reflects the NEW_DIRECTION: attribution + calibration first. The default instruction is **baseline evaluation + diagnostics**, not retraining.
+This task list is for the Hybrid Trajectory Doubt implementation (internal + token + higher-level predictor).
+Do not run training or evaluation until the ruleset rewrite is complete.
 
-Global constraints
-- All changes are optional and off-by-default.
-- Do not retrain or re-eval unless explicitly listed in the task below.
-- Use the manifest-driven workflow and hash checks so results are reproducible.
+Task order
 
-Single source of truth (read first if unsure)
-- `NEW_DIRECTION.md`
-- `BASELINE_WORKFLOW.md`
-- `configs/baseline_manifest.json`
-- `configs/dataset_aliases.json`
-- `outputs/baselines/baseline_hashes.json`
-- `RUN_LOG_TEMPLATE.md`
+0) **Ruleset + code integration (current)**
+   - Update `agents.md`, `NEW_DIRECTION.md`, `notes5.md`, `BASELINE_WORKFLOW.md`, `RUN_LOG_TEMPLATE.md`.
+   - Integrate Trajectory Doubt into the hybrid model and wire it into train/eval.
+   - Verify code compiles (no training/eval).
 
-Task order (do not skip; continue until complete)
+1) **Base model training (run only when explicitly requested)**
+   - Use `scripts/train.py` with `--model_type precision`.
+   - Save checkpoints under `outputs/hybrid_td/base/...`.
 
-0) **Baseline infrastructure sanity (no training/eval required)**
-   - Verify baseline manifest exists and points to correct dataset aliases.
-   - Ensure hash file exists at `outputs/baselines/baseline_hashes.json` (created by `scripts/pin_baselines.py`).
-   - If missing, run the pin script (this is a “baseline prep” task, not research).
-   - Notes file: `notes5.md` (update “Baseline status” section).
+2) **Trajectory Doubt pretraining (run only when explicitly requested)**
+   - Freeze the base model.
+   - Train TD components using the stability + predictiveness losses.
+   - Save checkpoints under `outputs/hybrid_td/td_pretrain/...`.
 
-1) **Baseline evaluation block (only if requested explicitly)**
-   - Use `scripts/run_eval_suite.py` with `--strict` and `--baseline_manifest outputs/baselines/baseline_hashes.json`.
-   - Log diagnostics with `--log_dir outputs/diagnostics --log_traces --log_energy_hist --log_alignment`.
-   - Write a run summary using `RUN_LOG_TEMPLATE.md`.
+3) **Hybrid finetuning (run only when explicitly requested)**
+   - Enable the router (internal/token/high-level).
+   - Finetune TD + router (base frozen unless otherwise requested).
+   - Save checkpoints under `outputs/hybrid_td/finetune/...`.
 
-2) **Attribution-focused tests (no retraining unless specified)**
-   - Use flags that change energy calibration/guardrails only:
-     - `--energy_norm`, `--energy_clip`, `--energy_persistence_filters`
-     - `--ctrl_K_slew_limit`, `--ctrl_K_bounds`, `--ctrl_warmup_steps`
-   - Each change is isolated and compared to baseline in the run log.
+4) **Evaluation + reporting (run only when explicitly requested)**
+   - Use `scripts/evaluate.py` and log TD metrics + router weights.
+   - Summarize interpretations using `RUN_LOG_TEMPLATE.md`.
 
-3) **Future work (explicitly requires retraining)**
-   - Only start if the user says “complete research tasks” AND explicitly allows retraining.
-   - Use the archived task list from prior work (notes6–notes13) as a reference.
+Legacy baseline workflow is archived in `LEGACY_RULESET.md`.

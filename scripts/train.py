@@ -627,15 +627,24 @@ def _arc2_task_start_indices(data, special):
     _ARC2_START_CACHE[data_id] = starts
     return starts
 
-def get_batch(data, batch_size, block_size, device):
+def get_batch(data, batch_size, block_size, device, labels=None):
     ix = torch.randint(len(data) - block_size, (batch_size,))
     x = torch.stack([torch.from_numpy((data[i:i+block_size]).astype(np.int64)) for i in ix])
     y = torch.stack([torch.from_numpy((data[i+1:i+1+block_size]).astype(np.int64)) for i in ix])
+    lbl = None
+    if labels is not None:
+        lbl = torch.stack([torch.from_numpy((labels[i+1:i+1+block_size]).astype(np.float32)) for i in ix]).unsqueeze(-1)
     if device == 'cuda':
         # pin arrays x,y, which allows us to move them to GPU asynchronously (non_blocking=True)
         x, y = x.pin_memory().to(device, non_blocking=True), y.pin_memory().to(device, non_blocking=True)
+        if lbl is not None:
+            lbl = lbl.pin_memory().to(device, non_blocking=True)
     else:
         x, y = x.to(device), y.to(device)
+        if lbl is not None:
+            lbl = lbl.to(device)
+    if lbl is not None:
+        return x, y, lbl
     return x, y
 
 def get_batch_arc2(data, batch_size, block_size, device, special, max_grid, max_resample):
@@ -769,19 +778,63 @@ def get_batch_arc2_enc_dec(data, batch_size, block_size, device, special, max_gr
          
     return enc_idx, enc_mask, dec_idx, dec_tgt
 
+def _maybe_build_train_cudagraph(model, model_type, device, batch_size, block_size):
+    if device != "cuda":
+        return None
+    if model_type in ("precision", "precision_token", "precision_hybrid"):
+        return None
+    try:
+        static_idx = torch.zeros((batch_size, block_size), device=device, dtype=torch.long)
+
+        def _forward():
+            if model_type in ('precision', 'precision_token', 'precision_hybrid'):
+                logits, _ = model(static_idx, return_aux=False)
+            else:
+                logits, _ = model(static_idx)
+            return logits
+
+        for _ in range(3):
+            _forward()
+        torch.cuda.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_logits = _forward()
+
+        def _graph_logits(idx_tensor):
+            static_idx.copy_(idx_tensor)
+            graph.replay()
+            return static_logits
+
+        print("[Train] Using CUDA graphs for eval forward.")
+        return _graph_logits
+    except Exception as exc:
+        try:
+            torch.cuda.synchronize()
+        except Exception:
+            pass
+        torch.cuda.empty_cache()
+        print(f"[Train] CUDA graph init failed, falling back: {exc}")
+        return None
+
+
 @torch.no_grad()
-def estimate_loss(model, eval_iters, train_data, val_data, batch_size, block_size, device, model_type):
+def estimate_loss(model, eval_iters, train_data, val_data, batch_size, block_size, device, model_type, use_cudagraph=False):
     out = {}
     model.eval()
+    graph_logits = _maybe_build_train_cudagraph(model, model_type, device, batch_size, block_size) if use_cudagraph else None
     for split, data in [('train', train_data), ('val', val_data)]:
         losses = torch.zeros(eval_iters)
         for k in range(eval_iters):
             X, Y = get_batch(data, batch_size, block_size, device)
-            with autocast(dtype=torch.bfloat16, enabled=(device == 'cuda')):
-                if model_type in ('precision', 'precision_token', 'precision_hybrid'):
-                    logits, _ = model(X, return_aux=False)
-                else:
-                    logits, _ = model(X)
+            if graph_logits is not None:
+                logits = graph_logits(X)
+            else:
+                with autocast(dtype=torch.bfloat16, enabled=(device == 'cuda')):
+                    if model_type in ('precision', 'precision_token', 'precision_hybrid'):
+                        logits, _ = model(X, return_aux=False)
+                    else:
+                        logits, _ = model(X)
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), Y.view(-1))
             losses[k] = loss.item()
         out[split] = losses.mean()
@@ -813,6 +866,17 @@ def train(args):
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Using device: {device}")
     use_bf16 = args.bf16 and device == 'cuda'
+    if args.td_train_only and args.model_type != 'precision_hybrid':
+        raise ValueError("td_train_only is only supported for precision_hybrid.")
+    if args.td_loss_weight > 0 and args.model_type != 'precision_hybrid':
+        raise ValueError("td_loss_weight is only supported for precision_hybrid.")
+    if args.td_freeze_base and args.model_type != 'precision_hybrid':
+        raise ValueError("td_freeze_base is only supported for precision_hybrid.")
+    if args.td_cp_loss_weight > 0 or args.td_cp_pos_weight is not None:
+        raise ValueError(
+            "Change-point TD supervision has been removed. "
+            "Use causal predictive TD losses (td_loss_weight + td_loss_w_pred/td_loss_w_ebs/td_loss_w_stability)."
+        )
 
     # Data loading
     data_dir = args.data_dir
@@ -854,6 +918,102 @@ def train(args):
             cfg.two_pass_nll_alignment = True
         if hasattr(cfg, "gate_fuse_mode") and run_args.pp_gate_fuse_mode is not None:
             cfg.gate_fuse_mode = run_args.pp_gate_fuse_mode
+        if hasattr(cfg, "td_enabled") and (run_args.td_enabled or run_args.td_train_only or run_args.td_router_on):
+            cfg.td_enabled = True
+        if hasattr(cfg, "td_variant") and run_args.td_variant is not None:
+            cfg.td_variant = run_args.td_variant
+        if hasattr(cfg, "td_router_on") and run_args.td_router_on:
+            cfg.td_router_on = True
+        if hasattr(cfg, "w_high") and run_args.pp_hybrid_w_high is not None:
+            cfg.w_high = run_args.pp_hybrid_w_high
+        if hasattr(cfg, "td_proj_dim") and run_args.td_proj_dim is not None:
+            cfg.td_proj_dim = run_args.td_proj_dim
+        if hasattr(cfg, "td_event_dim") and run_args.td_event_dim is not None:
+            cfg.td_event_dim = run_args.td_event_dim
+        if hasattr(cfg, "td_k_step") and run_args.td_k_step is not None:
+            cfg.td_k_step = run_args.td_k_step
+        if hasattr(cfg, "td_tau_s") and run_args.td_tau_s is not None:
+            cfg.td_tau_s = run_args.td_tau_s
+        if hasattr(cfg, "td_tau_td") and run_args.td_tau_td is not None:
+            cfg.td_tau_td = run_args.td_tau_td
+        if hasattr(cfg, "td_baseline_lam") and run_args.td_baseline_lam is not None:
+            cfg.td_baseline_lam = run_args.td_baseline_lam
+        if hasattr(cfg, "td_a") and run_args.td_a is not None:
+            cfg.td_a = run_args.td_a
+        if hasattr(cfg, "td_b") and run_args.td_b is not None:
+            cfg.td_b = run_args.td_b
+        if hasattr(cfg, "td_w1") and run_args.td_w1 is not None:
+            cfg.td_w1 = run_args.td_w1
+        if hasattr(cfg, "td_w2") and run_args.td_w2 is not None:
+            cfg.td_w2 = run_args.td_w2
+        if hasattr(cfg, "td_w4") and run_args.td_w4 is not None:
+            cfg.td_w4 = run_args.td_w4
+        if hasattr(cfg, "td_mlp_hidden") and run_args.td_mlp_hidden is not None:
+            cfg.td_mlp_hidden = run_args.td_mlp_hidden
+        if hasattr(cfg, "td_regime_temp") and run_args.td_regime_temp is not None:
+            cfg.td_regime_temp = run_args.td_regime_temp
+        if hasattr(cfg, "td_cp_target_rate") and run_args.td_cp_target_rate is not None:
+            cfg.td_cp_target_rate = run_args.td_cp_target_rate
+        if hasattr(cfg, "td_loss_w_usage") and run_args.td_loss_w_usage is not None:
+            cfg.td_loss_w_usage = run_args.td_loss_w_usage
+        if hasattr(cfg, "td_loss_w_conf") and run_args.td_loss_w_conf is not None:
+            cfg.td_loss_w_conf = run_args.td_loss_w_conf
+        if hasattr(cfg, "td_loss_w_skill") and run_args.td_loss_w_skill is not None:
+            cfg.td_loss_w_skill = run_args.td_loss_w_skill
+        if hasattr(cfg, "td_loss_w_cp") and run_args.td_loss_w_cp is not None:
+            cfg.td_loss_w_cp = run_args.td_loss_w_cp
+        if hasattr(cfg, "td_skill_margin") and run_args.td_skill_margin is not None:
+            cfg.td_skill_margin = run_args.td_skill_margin
+        if hasattr(cfg, "td_skill_gamma") and run_args.td_skill_gamma is not None:
+            cfg.td_skill_gamma = run_args.td_skill_gamma
+        if hasattr(cfg, "td_w_cp") and run_args.td_w_cp is not None:
+            cfg.td_w_cp = run_args.td_w_cp
+        if hasattr(cfg, "td_detach_h") and run_args.td_no_detach_h:
+            cfg.td_detach_h = False
+        if hasattr(cfg, "td_loss_w_pred"):
+            if run_args.td_loss_w_pred is not None:
+                cfg.td_loss_w_pred = run_args.td_loss_w_pred
+            elif run_args.td_loss_w_mhp is not None:
+                # Backward-compatible alias.
+                cfg.td_loss_w_pred = run_args.td_loss_w_mhp
+        if hasattr(cfg, "td_loss_w_mhp") and run_args.td_loss_w_mhp is not None:
+            cfg.td_loss_w_mhp = run_args.td_loss_w_mhp
+        if hasattr(cfg, "td_loss_w_stability") and run_args.td_loss_w_stability is not None:
+            cfg.td_loss_w_stability = run_args.td_loss_w_stability
+        if hasattr(cfg, "td_loss_w_ebs") and run_args.td_loss_w_ebs is not None:
+            cfg.td_loss_w_ebs = run_args.td_loss_w_ebs
+        if hasattr(cfg, "td_loss_min_events") and run_args.td_loss_min_events is not None:
+            cfg.td_loss_min_events = run_args.td_loss_min_events
+        if hasattr(cfg, "td_pred_logvar_min") and run_args.td_pred_logvar_min is not None:
+            cfg.td_pred_logvar_min = run_args.td_pred_logvar_min
+        if hasattr(cfg, "td_pred_logvar_max") and run_args.td_pred_logvar_max is not None:
+            cfg.td_pred_logvar_max = run_args.td_pred_logvar_max
+        if hasattr(cfg, "td_scale") and run_args.td_scale is not None:
+            cfg.td_scale = run_args.td_scale
+        if hasattr(cfg, "td_norm_mode") and run_args.td_norm_mode is not None:
+            cfg.td_norm_mode = run_args.td_norm_mode
+        if hasattr(cfg, "td_norm_lam") and run_args.td_norm_lam is not None:
+            cfg.td_norm_lam = run_args.td_norm_lam
+        if hasattr(cfg, "td_norm_eps") and run_args.td_norm_eps is not None:
+            cfg.td_norm_eps = run_args.td_norm_eps
+        if hasattr(cfg, "td_router_hidden") and run_args.td_router_hidden is not None:
+            cfg.td_router_hidden = run_args.td_router_hidden
+        if hasattr(cfg, "td_router_temperature") and run_args.router_temperature is not None:
+            cfg.td_router_temperature = run_args.router_temperature
+        if hasattr(cfg, "router_token_guard_on") and run_args.router_token_guard_on:
+            cfg.router_token_guard_on = True
+        if hasattr(cfg, "router_token_guard_lam") and run_args.router_token_guard_lam is not None:
+            cfg.router_token_guard_lam = run_args.router_token_guard_lam
+        if hasattr(cfg, "router_token_guard_k") and run_args.router_token_guard_k is not None:
+            cfg.router_token_guard_k = run_args.router_token_guard_k
+        if hasattr(cfg, "router_token_guard_offset") and run_args.router_token_guard_offset is not None:
+            cfg.router_token_guard_offset = run_args.router_token_guard_offset
+        if hasattr(cfg, "router_token_guard_internal_w") and run_args.router_token_guard_internal_w is not None:
+            cfg.router_token_guard_internal_w = run_args.router_token_guard_internal_w
+        if hasattr(cfg, "router_token_guard_cp_w") and run_args.router_token_guard_cp_w is not None:
+            cfg.router_token_guard_cp_w = run_args.router_token_guard_cp_w
+        if hasattr(cfg, "router_token_guard_td_w") and run_args.router_token_guard_td_w is not None:
+            cfg.router_token_guard_td_w = run_args.router_token_guard_td_w
 
     def _apply_energy_overrides(cfg, run_args):
         if run_args.energy_cross_layer_disagree or run_args.energy_state_transition_pred or run_args.energy_attention_retrieval_anomaly:
@@ -876,10 +1036,15 @@ def train(args):
         if run_args.energy_persistence_filters != "off":
             cfg.energy_persistence_filters = run_args.energy_persistence_filters
             cfg.energy_persistence_lam = run_args.energy_persistence_lam
-        if run_args.energy_mix not in ("none", "linear"):
+        if run_args.energy_mix not in ("none", "linear", "router_softmax"):
             raise ValueError("energy_mix mode not implemented yet.")
-        if run_args.router_inputs or run_args.router_temperature != 1.0 or run_args.router_hysteresis != "off" or run_args.router_min_dwell_steps != 0:
-            raise ValueError("Router options not implemented yet.")
+        if run_args.energy_mix == "router_softmax" and hasattr(cfg, "td_router_on"):
+            cfg.td_router_on = True
+            cfg.td_enabled = True
+        if run_args.router_inputs:
+            raise ValueError("router_inputs not implemented yet.")
+        if run_args.router_hysteresis != "off" or run_args.router_min_dwell_steps != 0:
+            raise ValueError("router_hysteresis/min_dwell not implemented yet.")
         if run_args.ctrl_target != "K_only" or run_args.ctrl_policy != "single_mode":
             raise ValueError("Control target/policy options not implemented yet.")
         if run_args.ctrl_gate_injection != "indirect_R_only":
@@ -949,14 +1114,27 @@ def train(args):
         raise ValueError("Unknown model type")
     
     model.to(device)
+    if args.init_from:
+        if not os.path.exists(args.init_from):
+            raise FileNotFoundError(f"init_from checkpoint not found: {args.init_from}")
+        state = torch.load(args.init_from, map_location=device)
+        try:
+            model.load_state_dict(state)
+        except RuntimeError as exc:
+            print(f"Warning: strict loading failed ({exc}). Loading with strict=False.")
+            model.load_state_dict(state, strict=False)
+    if args.model_type == 'precision_hybrid' and args.td_freeze_base and hasattr(model, "base"):
+        for param in model.base.parameters():
+            param.requires_grad = False
     if args.compile:
         if hasattr(torch, "compile"):
             print("Compiling model with torch.compile (control scan is compiler-disabled).")
             model = torch.compile(model)
         else:
             print("torch.compile not available; running without compilation.")
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        trainable_params,
         lr=args.learning_rate,
         betas=(args.adam_beta1, args.adam_beta2),
         eps=args.adam_eps,
@@ -975,6 +1153,7 @@ def train(args):
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     
     t0 = time.time()
+    td_active = args.model_type == 'precision_hybrid' and (args.td_train_only or args.td_loss_weight > 0.0)
 
     
     def get_lr(it):
@@ -1006,7 +1185,17 @@ def train(args):
                         args,
                     )
             else:
-                losses = estimate_loss(model, args.eval_iters, train_data, val_data, args.batch_size, block_size, device, args.model_type)
+                losses = estimate_loss(
+                    model,
+                    args.eval_iters,
+                    train_data,
+                    val_data,
+                    args.batch_size,
+                    block_size,
+                    device,
+                    args.model_type,
+                    use_cudagraph=args.eval_cudagraph,
+                )
             if use_arc2_mask:
                 tr = losses["train"]
                 va = losses["val"]
@@ -1102,11 +1291,19 @@ def train(args):
                 do_calib = args.surprise_calib and (iter_num % args.surprise_calib_interval == 0)
                 if args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
                     with autocast(dtype=torch.bfloat16, enabled=use_bf16):
-                        logits, aux = model(
-                            X,
-                            return_aux=do_calib,
-                            return_full_states=do_calib,
-                        )
+                        if args.model_type == 'precision_hybrid':
+                            logits, aux = model(
+                                X,
+                                return_aux=do_calib or td_active,
+                                return_full_states=do_calib,
+                                return_td_loss=td_active,
+                            )
+                        else:
+                            logits, aux = model(
+                                X,
+                                return_aux=do_calib,
+                                return_full_states=do_calib,
+                            )
                 else:
                     with autocast(dtype=torch.bfloat16, enabled=use_bf16):
                         logits, aux = model(X)
@@ -1117,6 +1314,14 @@ def train(args):
                     iter_num += 1
                     continue
                 loss = (loss_t * mask).sum() / denom
+                if td_active and args.model_type == 'precision_hybrid':
+                    td_loss = aux.get("td_loss")
+                    if td_loss is None:
+                        raise ValueError("td_loss missing; enable td_train_only/td_loss_weight and return_td_loss.")
+                    if args.td_train_only:
+                        loss = td_loss
+                    elif args.td_loss_weight > 0:
+                        loss = loss + args.td_loss_weight * td_loss
                 if do_calib and args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
                     z2 = aux.get("layer0_attn_z2")
                     if z2 is not None:
@@ -1143,8 +1348,19 @@ def train(args):
             X, Y = get_batch(train_data, args.batch_size, block_size, device)
             if args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
                 with autocast(dtype=torch.bfloat16, enabled=use_bf16):
-                    logits, aux = model(X, return_aux=True)
+                    if args.model_type == 'precision_hybrid':
+                        logits, aux = model(X, return_aux=True, return_td_loss=td_active)
+                    else:
+                        logits, aux = model(X, return_aux=True)
                     loss = F.cross_entropy(logits.view(-1, logits.size(-1)), Y.view(-1))
+                if td_active and args.model_type == 'precision_hybrid':
+                    td_loss = aux.get("td_loss")
+                    if td_loss is None:
+                        raise ValueError("td_loss missing; enable td_train_only/td_loss_weight and return_td_loss.")
+                    if args.td_train_only:
+                        loss = td_loss
+                    elif args.td_loss_weight > 0:
+                        loss = loss + args.td_loss_weight * td_loss
             else:
                 with autocast(dtype=torch.bfloat16, enabled=use_bf16):
                     _, loss = model(X, Y)
@@ -1170,7 +1386,16 @@ def train(args):
             if args.model_type in ('precision', 'precision_token', 'precision_hybrid') and 'aux' in locals():
                 z2 = aux.get("layer0_attn_z2_mean", torch.tensor(0.0)).item()
                 K = aux.get("layer0_attn_K_mean", torch.tensor(0.0)).item()
-                metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}, grad_norm: {norm:.4f}"
+                td_mean = aux.get("td")
+                if td_mean is not None and torch.is_tensor(td_mean):
+                    td_val = td_mean.mean().item()
+                    td_pred = aux.get("td_loss_pred")
+                    if td_pred is not None and torch.is_tensor(td_pred):
+                        metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}, TD: {td_val:.4f}, TDpred: {td_pred.item():.4f}, grad_norm: {norm:.4f}"
+                    else:
+                        metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}, TD: {td_val:.4f}, grad_norm: {norm:.4f}"
+                else:
+                    metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}, grad_norm: {norm:.4f}"
             else:
                 metrics_str = f" | grad_norm: {norm:.4f}"
                 
@@ -1181,14 +1406,16 @@ if __name__ == '__main__':
     parser.add_argument('--normal', action='store_true', help="Use run_experiment --normal training defaults.")
     parser.add_argument('--model_type', type=str, required=True, choices=['standard', 'standard_plus', 'precision', 'precision_token', 'precision_hybrid'])
     parser.add_argument('--data_dir', type=str, default=str(paths.DATA_DIR))
-    parser.add_argument('--dataset', type=str, choices=['normal', 'shifted', 'noise', 'recursive', 'associative', 'arc2', 'maestro', 'wikitext2', 'wikitext2_sp', 'shiftmix', 'opportunity'], help="Dataset shorthand (sets data_dir).")
+    parser.add_argument('--dataset', type=str, choices=['normal', 'shifted', 'noise', 'recursive', 'associative', 'arc2', 'maestro', 'wikitext2', 'wikitext2_sp', 'shiftmix', 'opportunity', 'regime_hsmm'], help="Dataset shorthand (sets data_dir).")
     parser.add_argument('--checkpoint_dir', type=str, default=str(paths.CHECKPOINT_DIR))
+    parser.add_argument('--init_from', type=str, default=None, help="Optional checkpoint path to initialize weights.")
     parser.add_argument('--batch_size', type=int, default=32) # Standard small batch
     parser.add_argument('--seed', type=int, default=1337)
     parser.add_argument('--block_size', type=int, default=128) # Small context for synthetic
     parser.add_argument('--max_iters', type=int, default=2000)
     parser.add_argument('--eval_interval', type=int, default=250)
     parser.add_argument('--eval_iters', type=int, default=50)
+    parser.add_argument('--eval_cudagraph', action='store_true', help="Use CUDA graphs for eval forward (faster on CUDA).")
     parser.add_argument('--learning_rate', type=float, default=3e-3) # Standard transformer LR
     parser.add_argument('--weight_decay', type=float, default=0.01)
     parser.add_argument('--grad_clip', type=float, default=1.0)
@@ -1237,6 +1464,56 @@ if __name__ == '__main__':
     parser.add_argument('--pp_hybrid_norm_eps', type=float, default=None, help="Hybrid: epsilon for normalization.")
     parser.add_argument('--pp_hybrid_one_pass_proxy', action='store_true', help="Hybrid: one-pass token proxy (anchored head).")
     parser.add_argument('--pp_hybrid_two_pass_align', action='store_true', help="Hybrid: align NLL proxy with controlled pass (extra pass).")
+    parser.add_argument('--pp_hybrid_w_high', type=float, default=None, help="Hybrid: weight for high-level TD channel.")
+    parser.add_argument('--td_enabled', action='store_true', help="Enable trajectory doubt channel (hybrid only).")
+    parser.add_argument('--td_variant', type=str, default=None, choices=['legacy', 'regime_v2', 'sticky_hmm'], help="TD variant (legacy, regime_v2, or sticky_hmm).")
+    parser.add_argument('--td_router_on', action='store_true', help="Enable router over internal/token/TD (hybrid only).")
+    parser.add_argument('--td_freeze_base', action='store_true', help="Freeze base model parameters (hybrid only).")
+    parser.add_argument('--td_train_only', action='store_true', help="Train only TD losses (hybrid only).")
+    parser.add_argument('--td_loss_weight', type=float, default=0.0, help="Add TD loss to LM loss (hybrid only).")
+    parser.add_argument('--td_cp_loss_weight', type=float, default=0.0, help=argparse.SUPPRESS)
+    parser.add_argument('--td_cp_pos_weight', type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--td_proj_dim', type=int, default=None, help="TD: projection dimension.")
+    parser.add_argument('--td_event_dim', type=int, default=None, help="TD: event belief size.")
+    parser.add_argument('--td_k_step', type=int, default=None, help="TD: update every k tokens.")
+    parser.add_argument('--td_tau_s', type=float, default=None, help="TD: slow state EMA.")
+    parser.add_argument('--td_tau_td', type=float, default=None, help="TD: TD EMA.")
+    parser.add_argument('--td_baseline_lam', type=float, default=None, help="TD: baseline EMA.")
+    parser.add_argument('--td_a', type=float, default=None, help="TD: EBS weight.")
+    parser.add_argument('--td_b', type=float, default=None, help="TD: MHP weight.")
+    parser.add_argument('--td_w1', type=float, default=None, help="TD: horizon-1 weight.")
+    parser.add_argument('--td_w2', type=float, default=None, help="TD: horizon-2 weight.")
+    parser.add_argument('--td_w4', type=float, default=None, help="TD: horizon-4 weight.")
+    parser.add_argument('--td_mlp_hidden', type=int, default=None, help="TD: predictor hidden size.")
+    parser.add_argument('--td_regime_temp', type=float, default=None, help="TD(v2): regime softmax temperature.")
+    parser.add_argument('--td_cp_target_rate', type=float, default=None, help="TD(v2): target boundary/change rate.")
+    parser.add_argument('--td_loss_w_usage', type=float, default=None, help="TD(v2): usage/diversity loss weight.")
+    parser.add_argument('--td_loss_w_conf', type=float, default=None, help="TD(v2): confidence/entropy loss weight.")
+    parser.add_argument('--td_loss_w_skill', type=float, default=None, help="TD(v2): predictor-vs-naive skill loss weight.")
+    parser.add_argument('--td_loss_w_cp', type=float, default=None, help="TD(v2): boundary-rate regularization weight.")
+    parser.add_argument('--td_skill_margin', type=float, default=None, help="TD(v2): skill hinge margin.")
+    parser.add_argument('--td_skill_gamma', type=float, default=None, help="TD(v2): naive baseline scale in skill loss.")
+    parser.add_argument('--td_w_cp', type=float, default=None, help="TD(v2): boundary term weight in TD score.")
+    parser.add_argument('--td_no_detach_h', action='store_true', help="TD: do not detach residual stream.")
+    parser.add_argument('--td_loss_w_pred', type=float, default=None, help="TD: loss weight for causal predictive latent error.")
+    parser.add_argument('--td_loss_w_mhp', type=float, default=None, help="TD: deprecated alias for --td_loss_w_pred.")
+    parser.add_argument('--td_loss_w_stability', type=float, default=None, help="TD: loss weight for stability.")
+    parser.add_argument('--td_loss_w_ebs', type=float, default=None, help="TD: loss weight for event-belief predictability (EBS).")
+    parser.add_argument('--td_loss_min_events', type=int, default=None, help="TD: minimum events before loss.")
+    parser.add_argument('--td_pred_logvar_min', type=float, default=None, help="TD: minimum log-variance clamp for predictive loss.")
+    parser.add_argument('--td_pred_logvar_max', type=float, default=None, help="TD: maximum log-variance clamp for predictive loss.")
+    parser.add_argument('--td_scale', type=float, default=None, help="TD: scale before mixing.")
+    parser.add_argument('--td_norm_mode', type=str, default=None, choices=['none', 'mean', 'median', 'ema'], help="TD: normalization mode.")
+    parser.add_argument('--td_norm_lam', type=float, default=None, help="TD: normalization EMA lambda.")
+    parser.add_argument('--td_norm_eps', type=float, default=None, help="TD: normalization epsilon.")
+    parser.add_argument('--td_router_hidden', type=int, default=None, help="TD: router hidden size.")
+    parser.add_argument('--router_token_guard_on', action='store_true', help="Router: suppress token channel on unsupported token shocks.")
+    parser.add_argument('--router_token_guard_lam', type=float, default=None, help="Router guard: EMA lambda for token-shock baseline.")
+    parser.add_argument('--router_token_guard_k', type=float, default=None, help="Router guard: sigmoid slope.")
+    parser.add_argument('--router_token_guard_offset', type=float, default=None, help="Router guard: support margin before suppressing token channel.")
+    parser.add_argument('--router_token_guard_internal_w', type=float, default=None, help="Router guard: internal-support weight.")
+    parser.add_argument('--router_token_guard_cp_w', type=float, default=None, help="Router guard: change-probability support weight.")
+    parser.add_argument('--router_token_guard_td_w', type=float, default=None, help="Router guard: TD-support weight.")
     parser.add_argument('--pp_gate_fuse_mode', type=str, default=None, choices=['none', 'k', 'fusion'], help="PP: apply gate directly to K/fusion (default none).")
     parser.add_argument('--energy_internal_mismatch', action='store_true', help="Energy source: internal mismatch (default).")
     parser.add_argument('--energy_token_nll_dev', action='store_true', help="Energy source: token NLL deviation.")
@@ -1300,7 +1577,7 @@ if __name__ == '__main__':
         if not _arg_provided("--warmup_iters"):
             args.warmup_iters = 200
         if not _arg_provided("--lr_min"):
-            args.lr_min = 1e-3
+            args.lr_min = 0.1 * args.learning_rate
         if not _arg_provided("--max_iters"):
             args.max_iters = 1500
         if not _arg_provided("--eval_interval"):
@@ -1319,6 +1596,8 @@ if __name__ == '__main__':
             args.data_dir = str(paths.DATA_DIR / "realworld" / "shiftmix_wt2_ptb")
         elif args.dataset == 'opportunity':
             args.data_dir = str(paths.DATA_DIR / "realworld" / "opportunity_tokens")
+        elif args.dataset == 'regime_hsmm':
+            args.data_dir = str(paths.DATA_DIR / "synthetic_regime_hsmm_tokens")
         else:
             args.data_dir = str(paths.DATA_DIR)
     if args.dataset == 'opportunity' and not _arg_provided("--vocab_size"):
@@ -1351,11 +1630,11 @@ if __name__ == '__main__':
             args.n_heads = StandardPlusConfig.n_heads
     elif args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
         if args.d_model is None:
-            args.d_model = PPConfig.d_model
+            args.d_model = PPConfig_Internal.d_model
         if args.n_layers is None:
-            args.n_layers = PPConfig.n_layers
+            args.n_layers = PPConfig_Internal.n_layers
         if args.n_heads is None:
-            args.n_heads = PPConfig.n_heads
+            args.n_heads = PPConfig_Internal.n_heads
     
     print("\nTRAINING HYPERPARAMS")
     print("-" * 60)
@@ -1379,6 +1658,10 @@ if __name__ == '__main__':
     print(f"max_iters         : {args.max_iters}")
     print(f"eval_interval     : {args.eval_interval}")
     print(f"seed              : {args.seed}")
+    if args.model_type == 'precision_hybrid':
+        print(f"td_loss_weight    : {args.td_loss_weight}")
+        if args.td_loss_w_pred is not None:
+            print(f"td_loss_w_pred    : {args.td_loss_w_pred}")
     if args.arc2_only_test_output or os.path.basename(os.path.normpath(args.data_dir)).lower() == "arc2":
         print(f"arc2_only_test_output : {args.arc2_only_test_output}")
         print(f"arc2_eval_iters       : {args.arc2_eval_iters}")

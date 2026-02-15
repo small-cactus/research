@@ -8,12 +8,15 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _iter_tokens(path: Path):
+def _iter_tokens(path: Path, eos_token: str | None = None):
     with path.open("r", encoding="utf-8") as f:
         for line in f:
             for tok in line.strip().split():
                 if tok:
                     yield tok
+            # Preserve line boundaries for LM training.
+            if eos_token is not None:
+                yield eos_token
 
 
 def _write_tokens(out_path: Path, tokens):
@@ -30,6 +33,12 @@ def main():
     parser.add_argument("--vocab_size", type=int, default=4096)
     parser.add_argument("--unk_token", type=str, default="<unk>")
     parser.add_argument("--eos_token", type=str, default="<eos>")
+    parser.add_argument(
+        "--append_eos_per_line",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Append <eos> after each input line (default: on).",
+    )
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir)
@@ -45,7 +54,8 @@ def main():
 
     # Build vocab from train split
     counter = Counter()
-    for tok in _iter_tokens(train_path):
+    eos_for_iter = args.eos_token if args.append_eos_per_line else None
+    for tok in _iter_tokens(train_path, eos_for_iter):
         counter[tok] += 1
 
     special = [args.unk_token, args.eos_token]
@@ -62,11 +72,8 @@ def main():
             out_path.unlink()
         total = 0
         buf = []
-        for tok in _iter_tokens(path):
-            if tok == args.eos_token:
-                idx = vocab.get(args.eos_token, vocab[args.unk_token])
-            else:
-                idx = vocab.get(tok, vocab[args.unk_token])
+        for tok in _iter_tokens(path, eos_for_iter):
+            idx = vocab.get(tok, vocab[args.unk_token])
             buf.append(idx)
             if len(buf) >= 100000:
                 total += _write_tokens(out_path, buf)
@@ -93,6 +100,7 @@ def main():
         "vocab_size": args.vocab_size,
         "unk_token": args.unk_token,
         "eos_token": args.eos_token,
+        "append_eos_per_line": bool(args.append_eos_per_line),
         "vocab_path": str(out_dir / "vocab.json"),
     }
 
@@ -106,4 +114,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

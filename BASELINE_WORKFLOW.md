@@ -1,44 +1,36 @@
-﻿# Baseline Workflow (Pin + Eval + Logs)
+﻿# Hybrid Trajectory Doubt Workflow
 
-This workflow is designed to make baseline runs reproducible, easy to audit, and hard to complete incorrectly.
+This workflow covers training, TD pretraining, hybrid finetuning, and evaluation for the new hybrid system.
 
-## 1) Dataset alias pinning
-- Paper-aligned synthetic: `test_shifted` (root `data/test_shifted.bin`).
-- New synthetic shifted tokens: `synthetic_shifted_test` (in `data/synthetic_shifted_tokens/`).
-
-Dataset aliases are captured in `configs/baseline_manifest.json` and `configs/dataset_aliases.json`.
-
-## 2) Freeze baseline checkpoints
-Run once after verifying checkpoints are correct:
+## 1) Base model training
+Train the base transformer (no TD modules active):
 
 ```powershell
-python scripts\pin_baselines.py --manifest configs\baseline_manifest.json
+python scripts\train.py --model_type precision --dataset <dataset> --checkpoint_dir outputs\hybrid_td\base\<run_name>
 ```
 
-This writes `outputs/baselines/baseline_hashes.json` with SHA256 for each baseline checkpoint.
-
-## 3) Baseline evaluation block
-Use `scripts/run_eval_suite.py` to evaluate the 4 baseline configs per dataset:
+## 2) Trajectory Doubt pretraining (freeze base)
+Train the TD components on frozen base streams:
 
 ```powershell
-python scripts\run_eval_suite.py --variant v1 --out outputs\evals\baseline_v1.json --baseline_manifest outputs\baselines\baseline_hashes.json --strict
+python scripts\train.py --model_type precision_hybrid --dataset <dataset> --checkpoint_dir outputs\hybrid_td\td_pretrain\<run_name> --td_train_only --td_freeze_base
 ```
 
-- `--variant v1` is only used for the hybrid checkpoint template.
-- `--strict` fails fast if any checkpoint is missing.
-- Add `--datasets paper_synthetic_shifted,synthetic_shifted_test` to explicitly compare the two synthetic regimes.
+## 3) Hybrid finetuning
+Enable router + TD and finetune (base frozen unless explicitly requested):
 
-## 4) Diagnostics logging
-Pass logging flags to `evaluate.py` to capture traces, histograms, and alignment stats.
-
-Example:
 ```powershell
-python scripts\evaluate.py --dataset shiftmix_test --model_type precision_token --checkpoint_dir outputs\checkpoints\wikitext2_sp_token_v1 --baseline_manifest outputs\baselines\baseline_hashes.json --log_dir outputs\diagnostics --log_traces --log_energy_hist --log_alignment
+python scripts\train.py --model_type precision_hybrid --dataset <dataset> --checkpoint_dir outputs\hybrid_td\finetune\<run_name> --td_router_on --td_freeze_base
 ```
 
-This adds:
-- `dataset_alias`, `data_path`, and `checkpoint_sha256` to JSON
-- `diagnostics_path` that points to a JSON log with histograms, alignment, triggers, and trace snippets
+## 4) Evaluation + diagnostics
+Evaluate and log TD metrics and router weights:
+
+```powershell
+python scripts\evaluate.py --model_type precision_hybrid --dataset <dataset> --checkpoint_dir outputs\hybrid_td\finetune\<run_name> --log_dir outputs\hybrid_td\diagnostics --log_traces --log_energy_hist --log_alignment --log_mode
+```
 
 ## 5) Document each run
-Use `RUN_LOG_TEMPLATE.md` to capture alignment, calibration, and interference notes.
+Use `RUN_LOG_TEMPLATE.md` to record metrics and interpretation.
+
+Legacy baseline workflow is archived in `LEGACY_RULESET.md`.

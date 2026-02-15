@@ -1,28 +1,19 @@
-Rules:
+﻿Rules (active)
 
-Read `NEW_DIRECTION.md` first. It describes the new research direction (attribution + calibration) and the core baseline block.
-Follow `NEXT_STEPS.md` for your tasks, stay on track. If you get lost, read `notes5.md` for context.
+Read `NEW_DIRECTION.md` first. It defines the Hybrid Trajectory Doubt system (internal + token + higher-level predictor) and the training/eval phases.
+Follow `NEXT_STEPS.md` for the current task order and status.
+`notes5.md` is the operational guide for datasets, paths, and current status.
 
-`notes5.md` is the current state and operational guide (secondary to this file). Other notes files are reference only.
+Scope:
+- Work only on the new hybrid implementation (internal + token + higher-level predictor), plus its training, testing, and finetuning.
+- Keep outputs and logs separate from legacy baselines.
 
-All baseline workflow docs live in one place:
-- `BASELINE_WORKFLOW.md` (single-page “how to run baselines”)
-- `configs/baseline_manifest.json` (dataset aliases + checkpoint dirs)
-- `configs/dataset_aliases.json` (paper synthetic vs new synthetic shifted)
-- `outputs/baselines/baseline_hashes.json` (checkpoint hashes from `scripts/pin_baselines.py`)
-- `RUN_LOG_TEMPLATE.md` (consistent run documentation)
+Run constraints:
+- Do not run training or evaluation until the ruleset rewrite is complete.
+- After that, run train/eval only when `NEXT_STEPS.md` or the user explicitly requests it.
 
-Prefer the manifest-driven tools:
-- `scripts/run_eval_suite.py` for baseline block
-- `scripts/pin_baselines.py` to freeze hashes
-- `scripts/describe_dataset.py` to print dataset alias mapping
+File safety:
+- Do not delete files or directories. If legacy instructions must be preserved, move them to `LEGACY_RULESET.md`.
 
-Do not retrain or re-eval unless explicitly required by `NEXT_STEPS.md` or the user asks for it.
-
-Do not modify files unless needed to complete a research task or fix a bug.
-Never ask for permission to modify files. Do not delete any files or directories unless explicitly told to, or if you just created them.
-You may revert changes if mistakes are made; keep backups if reverting.
-
-Do not stop early. Continue through all tasks in `NEXT_STEPS.md` sequentially. Only end your turn when all tasks are completed and documented.
-
-Do not ask for help; the user is not available to assist.
+Legacy instructions (inactive)
+- See `LEGACY_RULESET.md` for archived rules.

@@ -724,6 +724,9 @@ class PPTransformerLM(nn.Module):
                         if isinstance(v, torch.Tensor) and v.dim() == 3:
                             aux_out[f"layer{li}_{k}"] = v.detach()
 
+        if return_full_states:
+            aux_out["final_state"] = s.detach()
+
         s = self.ln_f(s)
         logits = self.lm_head(s)
 
