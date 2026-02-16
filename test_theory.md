@@ -1,82 +1,83 @@
-It can give you a reasonably robust **prediction error**, but only for a specific notion of “prediction error” and only if you verify a couple conditions.
+To test your extraction pipeline, u_sem must come from your extractor (top eigenspace of 
+𝐺
+G, robust PCA low rank component, etc.), not torch.randn.
 
-## What it will be robust for
+3 implementation details that change what the test means
+1) You inject into all time positions, not just the last token
 
-If you define prediction error as:
+This line broadcasts across T:
 
-**first order logit effect error**
-[
-e(u) = \lVert \Delta \ell_{\text{true}}(u) - J u_{\text{sem}} \rVert
-]
+perturbed = hidden + scale * vector.view(1, 1, -1)
 
-then the pipeline can be robust because:
 
-1. **Output aligned projection** (top eigenspace of (G = E[J^\top W J])) explicitly keeps directions that strongly affect logits on average.
-2. **Robust PCA** then isolates a low rank part that is stable across contexts while pushing bursty events into the sparse part.
+So you are shifting every position in the sequence at that layer. That is a much bigger and different intervention than “update at the current token”.
 
-So, you get a robust estimate of “how much of the update’s effect on logits is explained by a low dimensional, prediction relevant structure.”
+If your intent is “post prediction correction at the current step”, you probably want:
 
-## What it will NOT automatically be robust for
+hidden[:, -1, :] += scale * vector
 
-It will not automatically be robust for “higher order structure” if you mean:
+2) Hook point might not match “residual-stream write”
 
-* nonlinear downstream effects (interactions, saturation, gating)
-* cross token effects (effects on other positions through attention)
-* semantic structure that does not show up as a consistent linear logit direction
+You hook the output of layers[layer_idx]. Depending on how your block is written, that could be:
 
-This is because (J u) is a **1st order** approximation.
+after attention and MLP
 
-## The reliability test you should run (parameter free)
+after residual adds
 
-You can directly test whether your extracted structure gives a stable prediction error without training anything.
+after gating
 
-### Step 1: Measure true interventional logit change
+after layernorm
 
-For each sample, do an intervention forward pass at the same context:
+Your theory language “layer update (residual-stream write)” usually means a very specific point (often the sublayer output before residual addition, or the residual stream after addition). If you hook the wrong boundary, you are measuring a different Jacobian.
 
-* baseline logits: (\ell)
-* add only the extracted component (or scaled version) to the residual at that layer: (\ell(\alpha))
-* true change: (\Delta \ell_{\text{true}}(\alpha) = \ell(\alpha) - \ell(0))
+3) Epsilon size may be numerically fragile on GPU
 
-Use several small (\alpha) values (example: 0.25, 0.5, 1.0).
+epsilon = 1e-4 can be too small if anything is fp16 or if logits are large. A safer check is to compute the directional derivative using symmetric finite differences:
 
-### Step 2: Compare to linear prediction
+ℓ
+(
++
+𝜖
+)
+−
+ℓ
+(
+−
+𝜖
+)
+2
+𝜖
+2ϵ
+ℓ(+ϵ)−ℓ(−ϵ)
+	​
 
-Compute linear predicted change:
-[
-\Delta \ell_{\text{lin}}(\alpha) = \alpha , J u_{\text{sem}}
-]
 
-### Step 3: Check linearity and stability
+and verify stability across epsilon values, like 1e-3, 1e-4, 1e-5.
 
-Compute error curves:
-[
-r(\alpha) = \frac{\lVert \Delta \ell_{\text{true}}(\alpha) - \Delta \ell_{\text{lin}}(\alpha) \rVert}{\lVert \Delta \ell_{\text{true}}(\alpha) \rVert + 10^{-9}}
-]
+Minimal upgrades that make the test answer your real question
 
-If (r(\alpha)) stays low and does not explode as (\alpha) increases, your prediction error is robust.
+Replace random u_sem with your extracted component direction(s).
 
-### Step 4: Bootstrap confidence
+Inject only at the position you care about (likely -1).
 
-Resample contexts and recompute:
+Add cosine similarity between 
+Δ
+ℓ
+true
+Δℓ
+true
+	​
 
-* your subspace (top eigenspace of (G))
-* your low rank component (L)
-* the above error metric
+ and 
+Δ
+ℓ
+lin
+Δℓ
+lin
+	​
 
-If component directions and error remain stable under resampling, you have robustness.
+, not just norm ratio.
 
-## If you want robustness for genuinely higher order effects
+Test multiple epsilons, and use symmetric finite differences.
 
-Still parameter free, you can extend beyond (J):
-
-* estimate a **2nd order correction** using Hessian vector products along (u_{\text{sem}})
-  [
-  \Delta \ell \approx J u_{\text{sem}} + \frac{1}{2} u_{\text{sem}}^\top H u_{\text{sem}}
-  ]
-  You do not form (H), you use HVPs. This improves robustness when nonlinearity is the main failure mode.
-
-## Practical conclusion
-
-* Yes, it can reliably give a robust prediction error for the **linearizable, prediction relevant part** of higher order structure.
-* It is not automatically robust for nonlinear or interaction based “higher order” structure unless you validate linearity with interventions, and optionally add a 2nd order correction.
+Sweep larger alphas until you see r(alpha) increase, then you know where linearization breaks.
