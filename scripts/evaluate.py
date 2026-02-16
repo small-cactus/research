@@ -25,6 +25,8 @@ from src.utils import paths
 from src.utils.checkpoints import normalize_state_dict
 from src.data.midi_tokenizer import MidiTokenizerConfig, build_vocab
 
+_PRECISION_HYBRID_TYPES = ('precision_hybrid', 'precision_hybrid_memory', 'precision_hybrid_multistep')
+_PRECISION_ALL_TYPES = ('precision', 'precision_token') + _PRECISION_HYBRID_TYPES
 
 
 
@@ -169,7 +171,7 @@ def _print_progress(prefix, current, total):
 def _maybe_build_eval_cudagraph(model, model_type, device, block_size):
     if device != "cuda":
         return None
-    if model_type in ("precision", "precision_token", "precision_hybrid"):
+    if model_type in _PRECISION_ALL_TYPES:
         return None
     try:
         static_idx = torch.zeros((1, block_size), device=device, dtype=torch.long)
@@ -599,7 +601,7 @@ def evaluate(args):
         if ckpt_vocab is not None and ckpt_vocab != args.vocab_size:
             print(f"[Eval] Overriding vocab_size={args.vocab_size} with checkpoint vocab_size={ckpt_vocab}.", file=sys.stderr)
             args.vocab_size = ckpt_vocab
-    if args.model_type == "precision_hybrid":
+    if args.model_type in _PRECISION_HYBRID_TYPES:
         has_td = any(k.startswith("td_module.") for k in state.keys())
         has_router = any(k.startswith("router.") for k in state.keys())
         if has_td and not args.td_enabled:
@@ -869,6 +871,30 @@ def evaluate(args):
             _apply_pp_gate_overrides(config, run_args)
             _apply_energy_overrides(config, run_args)
             return PPTransformerLMHybridGate(config)
+        elif model_type == 'precision_hybrid_memory':
+            from src.models.precision_transformer_hybrid_gate_memory import PPTransformerLMHybridGateMemory, PPHybridGateMemoryConfig
+            n_mem = int(getattr(run_args, 'n_memory_tokens', 4))
+            config = PPHybridGateMemoryConfig(
+                vocab_size=vocab_size, max_seq_len=max_seq_len,
+                n_layers=n_layers, n_heads=n_heads, d_model=d_model,
+                n_memory_tokens=n_mem,
+            )
+            _apply_pp_overrides(config, run_args)
+            _apply_pp_gate_overrides(config, run_args)
+            _apply_energy_overrides(config, run_args)
+            return PPTransformerLMHybridGateMemory(config)
+        elif model_type == 'precision_hybrid_multistep':
+            from src.models.precision_transformer_hybrid_gate_multistep import PPTransformerLMHybridGateMultistep, PPHybridGateMultistepConfig
+            ms_w = float(getattr(run_args, 'multistep_aux_weight', 0.1))
+            config = PPHybridGateMultistepConfig(
+                vocab_size=vocab_size, max_seq_len=max_seq_len,
+                n_layers=n_layers, n_heads=n_heads, d_model=d_model,
+                multistep_aux_weight=ms_w,
+            )
+            _apply_pp_overrides(config, run_args)
+            _apply_pp_gate_overrides(config, run_args)
+            _apply_energy_overrides(config, run_args)
+            return PPTransformerLMHybridGateMultistep(config)
         return None
 
     model = get_model(args.model_type, args.vocab_size, args.block_size, args.n_layers, args.n_heads, args.d_model, args.use_normal_precision, args)
@@ -1035,7 +1061,7 @@ def evaluate(args):
         
         # Inference (No Gradients)
         with torch.no_grad():
-            if args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
+            if args.model_type in _PRECISION_ALL_TYPES:
                 if use_nll_gate:
                     # First pass: get logits for NLL-based gate
                     out = model(x, return_aux=True, return_full_states=True)
@@ -1111,7 +1137,7 @@ def evaluate(args):
             # NLL
             all_nll.append(loss_t.cpu().numpy().flatten())
             
-            if args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
+            if args.model_type in _PRECISION_ALL_TYPES:
                 # Precision Signals
                 z2 = aux.get('layer0_attn_z2', torch.zeros_like(loss_t)).cpu().numpy().flatten()
                 c_val = aux.get('layer0_attn_c', torch.zeros_like(loss_t)).cpu().numpy().flatten()
@@ -1335,7 +1361,7 @@ def evaluate(args):
                 "nll_post": float(nll_post),
             }
 
-            if args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
+            if args.model_type in _PRECISION_ALL_TYPES:
                 z2 = np.concatenate(all_signal_uncertainty) if all_signal_uncertainty else np.array([])
                 c_val = np.concatenate(all_signal_change) if all_signal_change else np.array([])
                 K_val = np.concatenate(all_K) if all_K else np.array([])
@@ -1433,7 +1459,7 @@ def evaluate(args):
                 )
                 
     # Noise Ratio
-    if mask is not None and len(full_R) > 0 and args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
+    if mask is not None and len(full_R) > 0 and args.model_type in _PRECISION_ALL_TYPES:
         full_mask = np.concatenate(all_mask)
         min_len = min(len(full_mask), len(full_R))
         full_mask = full_mask[:min_len]
@@ -1652,7 +1678,7 @@ def evaluate(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--normal', action='store_true', help="Run the full 'normal' evaluation suite (Standard vs Precision on Val/Shifted/Random).")
-    parser.add_argument('--model_type', type=str, default=None, choices=['standard', 'standard_plus', 'precision', 'precision_token', 'precision_hybrid'], help="Model type (required unless --normal).")
+    parser.add_argument('--model_type', type=str, default=None, choices=['standard', 'standard_plus', 'precision', 'precision_token', 'precision_hybrid', 'precision_hybrid_memory', 'precision_hybrid_multistep'], help="Model type (required unless --normal).")
     parser.add_argument('--use_normal_precision', action='store_true', help="Use the full precision_transformer.py implementation (not internal).")
     parser.add_argument('--d_model', type=int, default=None)
     parser.add_argument('--checkpoint_dir', type=str, default=str(paths.CHECKPOINT_DIR))
@@ -1984,7 +2010,7 @@ if __name__ == '__main__':
                 args.n_layers = StandardPlusConfig.n_layers
             if args.n_heads is None:
                 args.n_heads = StandardPlusConfig.n_heads
-        elif args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
+        elif args.model_type in _PRECISION_ALL_TYPES:
             if args.d_model is None:
                 args.d_model = PPConfig_Internal.d_model
             if args.n_layers is None:

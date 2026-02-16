@@ -14,17 +14,38 @@ from src.models.precision_transformer_internal import PPTransformerLM as BasePPT
 class PPTokenGateConfig(PPConfig):
     # Gate driven by token-level surprise (NLL)
     nll_lam: float = 0.05
-    nll_k_g: float = 1.0
-    nll_delta_e_scale: float = 1.0
-
+# Helper to disable compilation for recurrent loops (forces graph break)
+def _disable_compile(fn):
+    if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
+        return torch.compiler.disable(fn)
+    elif hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "disable"):
+        return torch._dynamo.disable(fn)
+    return fn
 
 def _causal_ema_scan(x: torch.Tensor, lam: float, x0: Optional[torch.Tensor] = None) -> torch.Tensor:
-    B, T, _ = x.shape
-    y = torch.zeros_like(x)
-    prev = torch.zeros((B, 1, 1), device=x.device, dtype=x.dtype) if x0 is None else x0
-    for t in range(T):
-        prev = (1.0 - lam) * prev + lam * x[:, t:t+1, :]
-        y[:, t:t+1, :] = prev
+    """
+    Parallel causal EMA scan using log-time associative scan (Hillis-Steele).
+    y[t] = (1-lam)*y[t-1] + lam*x[t]
+    """
+    B, T, D = x.shape
+    alpha = 1.0 - lam
+    
+    # Base term: lam * x[t]
+    y = lam * x
+    
+    # Perform parallel scan with doubling
+    cur_alpha = alpha
+    t_step = 1
+    while t_step < T:
+        y[:, t_step:, :] = y[:, t_step:, :] + cur_alpha * y[:, :-t_step, :]
+        cur_alpha = cur_alpha * cur_alpha
+        t_step *= 2
+        
+    if x0 is not None:
+        t_idx = torch.arange(1, T + 1, device=x.device, dtype=x.dtype).view(1, T, 1)
+        decay = torch.pow(alpha, t_idx)
+        y = y + decay * x0
+        
     return y
 
 

@@ -87,13 +87,47 @@ class PPHybridGateConfig(PPConfig):
     w_high: float = 0.0
 
 
+# Helper to disable compilation for recurrent loops (forces graph break)
+def _disable_compile(fn):
+    if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
+        return torch.compiler.disable(fn)
+    elif hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "disable"):
+        return torch._dynamo.disable(fn)
+    return fn
+
 def _causal_ema_scan(x: torch.Tensor, lam: float, x0: Optional[torch.Tensor] = None) -> torch.Tensor:
-    B, T, _ = x.shape
-    y = torch.zeros_like(x)
-    prev = torch.zeros((B, 1, 1), device=x.device, dtype=x.dtype) if x0 is None else x0
-    for t in range(T):
-        prev = (1.0 - lam) * prev + lam * x[:, t:t+1, :]
-        y[:, t:t+1, :] = prev
+    """
+    Parallel causal EMA scan using log-time associative scan (Hillis-Steele).
+    y[t] = (1-lam)*y[t-1] + lam*x[t]
+    
+    This implementation uses O(log T) sequential steps of vectorized operations,
+    allowing Inductor to compile efficient kernels without unrolling O(T) times.
+    """
+    B, T, D = x.shape
+    alpha = 1.0 - lam
+    
+    # Base term: lam * x[t]
+    y = lam * x
+    
+    # Perform parallel scan with doubling
+    # t_step = 1, 2, 4, 8, ...
+    cur_alpha = alpha
+    t_step = 1
+    while t_step < T:
+        # y[t] += alpha^t_step * y[t-t_step]
+        # We use a view to shift right by t_step
+        y[:, t_step:, :] = y[:, t_step:, :] + cur_alpha * y[:, :-t_step, :]
+        cur_alpha = cur_alpha * cur_alpha
+        t_step *= 2
+        
+    if x0 is not None:
+        # Add decay from initial state x0
+        # y[t] += alpha^(t+1) * x0
+        t_idx = torch.arange(1, T + 1, device=x.device, dtype=x.dtype).view(1, T, 1)
+        # Numerical stability note: standard pow() is fine for bfloat16 range
+        decay = torch.pow(alpha, t_idx)
+        y = y + decay * x0
+        
     return y
 
 
@@ -534,29 +568,32 @@ class PPTransformerLMHybridGate(nn.Module):
         # Two-pass path (required when TD/router/high-level channel are active).
         self.base.cfg.hybrid_mix_internal = False
 
-        # Pass 1: get logits + internal e
-        logits1, aux1 = self.base(idx, return_aux=True, return_full_states=True)
-        G_seq, nll_delta, _ = self._compute_nll_proxy(logits1, idx)
+        # Pass 1: get logits + internal e.
+        # No gradients needed — G_seq is detached, and the delta/internal-e
+        # flow into Pass 2 as *inputs* (detached via _detach_delta).
+        with torch.no_grad():
+            logits1, aux1 = self.base(idx, return_aux=True, return_full_states=True)
+            G_seq, nll_delta, _ = self._compute_nll_proxy(logits1, idx)
 
-        scale_stats: Dict[str, torch.Tensor] = {}
-        td_aux: Optional[Dict[str, torch.Tensor]] = None
-        td_e: Optional[torch.Tensor] = None
-        router_stats: Dict[str, torch.Tensor] = {}
-        if self.cfg.two_pass_nll_alignment:
-            # Pass 2: align token proxy to controlled logits
-            logits2, aux2 = self.base(
-                idx,
-                return_aux=True,
-                return_full_states=True,
-                gate_override=G_seq,
-                delta_e_override=None,
-            )
-            _, nll_delta, _ = self._compute_nll_proxy(logits2, idx)
-            internal_e = self._extract_internal_layers(aux2)
-            td_source = aux2
-        else:
-            internal_e = self._extract_internal_layers(aux1)
-            td_source = aux1
+            scale_stats: Dict[str, torch.Tensor] = {}
+            td_aux: Optional[Dict[str, torch.Tensor]] = None
+            td_e: Optional[torch.Tensor] = None
+            router_stats: Dict[str, torch.Tensor] = {}
+            if self.cfg.two_pass_nll_alignment:
+                # Pass 2: align token proxy to controlled logits
+                logits2, aux2 = self.base(
+                    idx,
+                    return_aux=True,
+                    return_full_states=True,
+                    gate_override=G_seq,
+                    delta_e_override=None,
+                )
+                _, nll_delta, _ = self._compute_nll_proxy(logits2, idx)
+                internal_e = self._extract_internal_layers(aux2)
+                td_source = aux2
+            else:
+                internal_e = self._extract_internal_layers(aux1)
+                td_source = aux1
 
         if self.cfg.td_enabled and self.td_module is not None:
             td_state = td_source.get("final_state")

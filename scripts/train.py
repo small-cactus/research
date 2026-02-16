@@ -10,6 +10,7 @@ import numpy as np
 import random
 import torch
 import torch.nn as nn
+import torch._dynamo  # Ensure dynamo is loaded for Windows fix
 import json
 from torch.nn import functional as F
 from sklearn.metrics import roc_auc_score
@@ -25,6 +26,11 @@ from src.models.standard_transformer_plus import StandardPlusTransformer, Standa
 from src.models.precision_transformer_internal import PPTransformerLM as PPTransformerLM_Internal, PPConfig as PPConfig_Internal
 from src.models.precision_transformer_token_gate import PPTransformerLMTokenGate, PPTokenGateConfig
 from src.models.precision_transformer_hybrid_gate import PPTransformerLMHybridGate, PPHybridGateConfig
+from src.models.precision_transformer_hybrid_gate_memory import PPTransformerLMHybridGateMemory, PPHybridGateMemoryConfig
+from src.models.precision_transformer_hybrid_gate_multistep import PPTransformerLMHybridGateMultistep, PPHybridGateMultistepConfig
+
+_PRECISION_HYBRID_TYPES = ('precision_hybrid', 'precision_hybrid_memory', 'precision_hybrid_multistep')
+_PRECISION_ALL_TYPES = ('precision', 'precision_token') + _PRECISION_HYBRID_TYPES
 from src.data.generate_data import ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
 from src.utils import paths
 from src.utils.checkpoints import unwrap_model
@@ -781,13 +787,13 @@ def get_batch_arc2_enc_dec(data, batch_size, block_size, device, special, max_gr
 def _maybe_build_train_cudagraph(model, model_type, device, batch_size, block_size):
     if device != "cuda":
         return None
-    if model_type in ("precision", "precision_token", "precision_hybrid"):
+    if model_type in _PRECISION_ALL_TYPES:
         return None
     try:
         static_idx = torch.zeros((batch_size, block_size), device=device, dtype=torch.long)
 
         def _forward():
-            if model_type in ('precision', 'precision_token', 'precision_hybrid'):
+            if model_type in _PRECISION_ALL_TYPES:
                 logits, _ = model(static_idx, return_aux=False)
             else:
                 logits, _ = model(static_idx)
@@ -831,7 +837,7 @@ def estimate_loss(model, eval_iters, train_data, val_data, batch_size, block_siz
                 logits = graph_logits(X)
             else:
                 with autocast(dtype=torch.bfloat16, enabled=(device == 'cuda')):
-                    if model_type in ('precision', 'precision_token', 'precision_hybrid'):
+                    if model_type in _PRECISION_ALL_TYPES:
                         logits, _ = model(X, return_aux=False)
                     else:
                         logits, _ = model(X)
@@ -866,12 +872,12 @@ def train(args):
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Using device: {device}")
     use_bf16 = args.bf16 and device == 'cuda'
-    if args.td_train_only and args.model_type != 'precision_hybrid':
-        raise ValueError("td_train_only is only supported for precision_hybrid.")
-    if args.td_loss_weight > 0 and args.model_type != 'precision_hybrid':
-        raise ValueError("td_loss_weight is only supported for precision_hybrid.")
-    if args.td_freeze_base and args.model_type != 'precision_hybrid':
-        raise ValueError("td_freeze_base is only supported for precision_hybrid.")
+    if args.td_train_only and args.model_type not in _PRECISION_HYBRID_TYPES:
+        raise ValueError("td_train_only is only supported for precision_hybrid variants.")
+    if args.td_loss_weight > 0 and args.model_type not in _PRECISION_HYBRID_TYPES:
+        raise ValueError("td_loss_weight is only supported for precision_hybrid variants.")
+    if args.td_freeze_base and args.model_type not in _PRECISION_HYBRID_TYPES:
+        raise ValueError("td_freeze_base is only supported for precision_hybrid variants.")
     if args.td_cp_loss_weight > 0 or args.td_cp_pos_weight is not None:
         raise ValueError(
             "Change-point TD supervision has been removed. "
@@ -1110,6 +1116,24 @@ def train(args):
         _apply_pp_gate_overrides(config, args)
         _apply_energy_overrides(config, args)
         model = PPTransformerLMHybridGate(config)
+    elif args.model_type == 'precision_hybrid_memory':
+        config = PPHybridGateMemoryConfig(
+            vocab_size=vocab_size, max_seq_len=block_size,
+            n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
+            n_memory_tokens=args.n_memory_tokens,
+        )
+        _apply_pp_gate_overrides(config, args)
+        _apply_energy_overrides(config, args)
+        model = PPTransformerLMHybridGateMemory(config)
+    elif args.model_type == 'precision_hybrid_multistep':
+        config = PPHybridGateMultistepConfig(
+            vocab_size=vocab_size, max_seq_len=block_size,
+            n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
+            multistep_aux_weight=args.multistep_aux_weight,
+        )
+        _apply_pp_gate_overrides(config, args)
+        _apply_energy_overrides(config, args)
+        model = PPTransformerLMHybridGateMultistep(config)
     else:
         raise ValueError("Unknown model type")
     
@@ -1123,11 +1147,42 @@ def train(args):
         except RuntimeError as exc:
             print(f"Warning: strict loading failed ({exc}). Loading with strict=False.")
             model.load_state_dict(state, strict=False)
-    if args.model_type == 'precision_hybrid' and args.td_freeze_base and hasattr(model, "base"):
+    if args.model_type in _PRECISION_HYBRID_TYPES and args.td_freeze_base and hasattr(model, "base"):
         for param in model.base.parameters():
             param.requires_grad = False
     if args.compile:
         if hasattr(torch, "compile"):
+            # Fix Windows file locking: torch._inductor.codecache.write_atomic
+            # uses Path.rename() which fails on Windows when dest exists.
+            # Monkey-patch to use os.replace() which is atomic on all platforms.
+            if os.name == 'nt':
+                try:
+                    import torch._inductor.codecache as _codecache
+                    import threading
+                    from pathlib import Path
+                    _orig_write_atomic = _codecache.write_atomic
+
+                    def _write_atomic_win(path_, content, make_dirs=False, encode_utf_8=False):
+                        assert isinstance(content, (str, bytes))
+                        path = Path(path_)
+                        if make_dirs:
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_path = path.parent / f".{os.getpid()}.{threading.get_ident()}.tmp"
+                        write_mode = "w" if isinstance(content, str) else "wb"
+                        with tmp_path.open(write_mode, encoding="utf-8" if encode_utf_8 else None) as f:
+                            f.write(content)
+                        try:
+                            os.replace(str(tmp_path), str(path))  # atomic on Windows
+                        except OSError:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+
+                    _codecache.write_atomic = _write_atomic_win
+                    print("Applied Windows file-locking fix for torch.compile.")
+                except Exception as e:
+                    print(f"Warning: Could not apply Windows compile fix: {e}")
             print("Compiling model with torch.compile (control scan is compiler-disabled).")
             model = torch.compile(model)
         else:
@@ -1153,7 +1208,8 @@ def train(args):
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     
     t0 = time.time()
-    td_active = args.model_type == 'precision_hybrid' and (args.td_train_only or args.td_loss_weight > 0.0)
+    td_active = args.model_type in _PRECISION_HYBRID_TYPES and (args.td_train_only or args.td_loss_weight > 0.0)
+    multistep_active = args.model_type == 'precision_hybrid_multistep' and args.multistep_aux_weight > 0.0
 
     
     def get_lr(it):
@@ -1171,7 +1227,11 @@ def train(args):
     while iter_num < args.max_iters:
         # Evaluation
         if iter_num % args.eval_interval == 0:
-            if use_arc2_mask:
+            losses = None
+            # Skip initial eval if requested, to speed up startup
+            if iter_num == 0 and args.skip_initial_eval:
+                print("Skipping initial evaluation to start training immediately.")
+            elif use_arc2_mask:
                 if iter_num == 0 and args.arc2_skip_initial_eval:
                     print("Skipping initial ARC2 eval to avoid long startup pause.")
                     losses = {"train": {"acc": float("nan"), "calib": {}}, "val": {"acc": float("nan"), "calib": {}}}
@@ -1196,49 +1256,51 @@ def train(args):
                     args.model_type,
                     use_cudagraph=args.eval_cudagraph,
                 )
-            if use_arc2_mask:
-                tr = losses["train"]
-                va = losses["val"]
-                if args.arc2_eval_mode == "final":
-                    trc = tr.get("calib", {})
-                    vac = va.get("calib", {})
-                    print(
-                        f"step {iter_num}: train acc {tr['acc']:.4f}, val acc {va['acc']:.4f} | "
-                        f"train z2_auc {trc.get('auc', float('nan')):.3f} corr {trc.get('corr', float('nan')):.3f} "
-                        f"(z2_c {trc.get('z2_correct', float('nan')):.3f} z2_w {trc.get('z2_wrong', float('nan')):.3f}) | "
-                        f"val z2_auc {vac.get('auc', float('nan')):.3f} corr {vac.get('corr', float('nan')):.3f} "
-                        f"(z2_c {vac.get('z2_correct', float('nan')):.3f} z2_w {vac.get('z2_wrong', float('nan')):.3f})"
-                    )
-                else:
-                    trp = tr.get("proxy", {})
-                    vap = va.get("proxy", {})
-                    print(
-                        f"step {iter_num}: train nll {trp.get('nll_out', float('nan')):.4f}, "
-                        f"val nll {vap.get('nll_out', float('nan')):.4f} | "
-                        f"train z2_nll_corr {trp.get('z2_nll_corr', float('nan')):.3f} "
-                        f"(z2_mean {trp.get('z2_mean', float('nan')):.3f}) | "
-                        f"val z2_nll_corr {vap.get('z2_nll_corr', float('nan')):.3f} "
-                        f"(z2_mean {vap.get('z2_mean', float('nan')):.3f})"
-                    )
-            else:
-                print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
             
-            if use_arc2_mask:
-                if args.arc2_eval_mode == "final":
-                    val_score = losses['val']['acc']
-                    better = val_score > best_val_loss
+            if losses is not None:
+                if use_arc2_mask:
+                    tr = losses["train"]
+                    va = losses["val"]
+                    if args.arc2_eval_mode == "final":
+                        trc = tr.get("calib", {})
+                        vac = va.get("calib", {})
+                        print(
+                            f"step {iter_num}: train acc {tr['acc']:.4f}, val acc {va['acc']:.4f} | "
+                            f"train z2_auc {trc.get('auc', float('nan')):.3f} corr {trc.get('corr', float('nan')):.3f} "
+                            f"(z2_c {trc.get('z2_correct', float('nan')):.3f} z2_w {trc.get('z2_wrong', float('nan')):.3f}) | "
+                            f"val z2_auc {vac.get('auc', float('nan')):.3f} corr {vac.get('corr', float('nan')):.3f} "
+                            f"(z2_c {vac.get('z2_correct', float('nan')):.3f} z2_w {vac.get('z2_wrong', float('nan')):.3f})"
+                        )
+                    else:
+                        trp = tr.get("proxy", {})
+                        vap = va.get("proxy", {})
+                        print(
+                            f"step {iter_num}: train nll {trp.get('nll_out', float('nan')):.4f}, "
+                            f"val nll {vap.get('nll_out', float('nan')):.4f} | "
+                            f"train z2_nll_corr {trp.get('z2_nll_corr', float('nan')):.3f} "
+                            f"(z2_mean {trp.get('z2_mean', float('nan')):.3f}) | "
+                            f"val z2_nll_corr {vap.get('z2_nll_corr', float('nan')):.3f} "
+                            f"(z2_mean {vap.get('z2_mean', float('nan')):.3f})"
+                        )
                 else:
-                    val_score = losses['val']['proxy'].get('nll_out', float('inf'))
-                    better = val_score < best_val_loss
-                if better:
-                    best_val_loss = val_score
-                    print(f"Saving checkpoint to {args.checkpoint_dir}/{args.model_type}_best.pt")
-                    torch.save(unwrap_model(model).state_dict(), os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt"))
-            else:
-                if losses['val'] < best_val_loss:
-                    best_val_loss = losses['val']
-                    print(f"Saving checkpoint to {args.checkpoint_dir}/{args.model_type}_best.pt")
-                    torch.save(unwrap_model(model).state_dict(), os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt"))
+                    print(f"step {iter_num}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+                
+                if use_arc2_mask:
+                    if args.arc2_eval_mode == "final":
+                        val_score = losses['val']['acc']
+                        better = val_score > best_val_loss
+                    else:
+                        val_score = losses['val']['proxy'].get('nll_out', float('inf'))
+                        better = val_score < best_val_loss
+                    if better:
+                        best_val_loss = val_score
+                        print(f"Saving checkpoint to {args.checkpoint_dir}/{args.model_type}_best.pt")
+                        torch.save(unwrap_model(model).state_dict(), os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt"))
+                else:
+                    if losses['val'] < best_val_loss:
+                        best_val_loss = losses['val']
+                        print(f"Saving checkpoint to {args.checkpoint_dir}/{args.model_type}_best.pt")
+                        torch.save(unwrap_model(model).state_dict(), os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt"))
                 
         # Training step
         if use_arc2_mask:
@@ -1255,6 +1317,13 @@ def train(args):
                 if enc_idx is None:
                     iter_num += 1
                     continue
+                
+                # timing and logging
+                t1 = time.time()
+                dt = t1 - t0
+                t0 = t1
+                if iter_num % 10 == 0:
+                    print(f"step {iter_num}: time {dt*1000:.2f}ms")
                 
                 do_calib = args.surprise_calib and (iter_num % args.surprise_calib_interval == 0)
                 if args.model_type == 'precision':
@@ -1289,15 +1358,21 @@ def train(args):
                     iter_num += 1
                     continue
                 do_calib = args.surprise_calib and (iter_num % args.surprise_calib_interval == 0)
-                if args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
+                if args.model_type in _PRECISION_ALL_TYPES:
                     with autocast(dtype=torch.bfloat16, enabled=use_bf16):
-                        if args.model_type == 'precision_hybrid':
-                            logits, aux = model(
-                                X,
-                                return_aux=do_calib or td_active,
-                                return_full_states=do_calib,
+                        if args.model_type in _PRECISION_HYBRID_TYPES:
+                            
+                            # STABILIZATION: Force consistent kwargs for torch.compile
+                            # Toggling return_aux/full_states triggers recompilation.
+                            # Always return aux (low overhead), never return full states (high overhead/memory).
+                            fwd_kwargs = dict(
+                                return_aux=True,
+                                return_full_states=False,  # Disable for training speed/stability
                                 return_td_loss=td_active,
                             )
+                            if args.model_type == 'precision_hybrid_multistep':
+                                fwd_kwargs['compute_multistep'] = multistep_active
+                            logits, aux = model(X, **fwd_kwargs)
                         else:
                             logits, aux = model(
                                 X,
@@ -1314,7 +1389,7 @@ def train(args):
                     iter_num += 1
                     continue
                 loss = (loss_t * mask).sum() / denom
-                if td_active and args.model_type == 'precision_hybrid':
+                if td_active and args.model_type in _PRECISION_HYBRID_TYPES:
                     td_loss = aux.get("td_loss")
                     if td_loss is None:
                         raise ValueError("td_loss missing; enable td_train_only/td_loss_weight and return_td_loss.")
@@ -1322,7 +1397,11 @@ def train(args):
                         loss = td_loss
                     elif args.td_loss_weight > 0:
                         loss = loss + args.td_loss_weight * td_loss
-                if do_calib and args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
+                if multistep_active and args.model_type == 'precision_hybrid_multistep':
+                    ms_loss = aux.get('multistep_loss')
+                    if ms_loss is not None:
+                        loss = loss + args.multistep_aux_weight * ms_loss
+                if do_calib and args.model_type in _PRECISION_ALL_TYPES:
                     z2 = aux.get("layer0_attn_z2")
                     if z2 is not None:
                         z2 = z2[:, 1:, :].squeeze(-1)
@@ -1346,14 +1425,17 @@ def train(args):
                             loss = loss + args.surprise_calib_weight * calib_loss
         else:
             X, Y = get_batch(train_data, args.batch_size, block_size, device)
-            if args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
+            if args.model_type in _PRECISION_ALL_TYPES:
                 with autocast(dtype=torch.bfloat16, enabled=use_bf16):
-                    if args.model_type == 'precision_hybrid':
-                        logits, aux = model(X, return_aux=True, return_td_loss=td_active)
+                    if args.model_type in _PRECISION_HYBRID_TYPES:
+                        fwd_kwargs = dict(return_aux=True, return_td_loss=td_active)
+                        if args.model_type == 'precision_hybrid_multistep':
+                            fwd_kwargs['compute_multistep'] = multistep_active
+                        logits, aux = model(X, **fwd_kwargs)
                     else:
                         logits, aux = model(X, return_aux=True)
                     loss = F.cross_entropy(logits.view(-1, logits.size(-1)), Y.view(-1))
-                if td_active and args.model_type == 'precision_hybrid':
+                if td_active and args.model_type in _PRECISION_HYBRID_TYPES:
                     td_loss = aux.get("td_loss")
                     if td_loss is None:
                         raise ValueError("td_loss missing; enable td_train_only/td_loss_weight and return_td_loss.")
@@ -1361,6 +1443,10 @@ def train(args):
                         loss = td_loss
                     elif args.td_loss_weight > 0:
                         loss = loss + args.td_loss_weight * td_loss
+                if multistep_active and args.model_type == 'precision_hybrid_multistep':
+                    ms_loss = aux.get('multistep_loss')
+                    if ms_loss is not None:
+                        loss = loss + args.multistep_aux_weight * ms_loss
             else:
                 with autocast(dtype=torch.bfloat16, enabled=use_bf16):
                     _, loss = model(X, Y)
@@ -1383,7 +1469,7 @@ def train(args):
             
             # Extract metrics if available
             metrics_str = ""
-            if args.model_type in ('precision', 'precision_token', 'precision_hybrid') and 'aux' in locals():
+            if args.model_type in _PRECISION_ALL_TYPES and 'aux' in locals():
                 z2 = aux.get("layer0_attn_z2_mean", torch.tensor(0.0)).item()
                 K = aux.get("layer0_attn_K_mean", torch.tensor(0.0)).item()
                 td_mean = aux.get("td")
@@ -1404,7 +1490,7 @@ def train(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--normal', action='store_true', help="Use run_experiment --normal training defaults.")
-    parser.add_argument('--model_type', type=str, required=True, choices=['standard', 'standard_plus', 'precision', 'precision_token', 'precision_hybrid'])
+    parser.add_argument('--model_type', type=str, required=True, choices=['standard', 'standard_plus', 'precision', 'precision_token', 'precision_hybrid', 'precision_hybrid_memory', 'precision_hybrid_multistep'])
     parser.add_argument('--data_dir', type=str, default=str(paths.DATA_DIR))
     parser.add_argument('--dataset', type=str, choices=['normal', 'shifted', 'noise', 'recursive', 'associative', 'arc2', 'maestro', 'wikitext2', 'wikitext2_sp', 'shiftmix', 'opportunity', 'regime_hsmm'], help="Dataset shorthand (sets data_dir).")
     parser.add_argument('--checkpoint_dir', type=str, default=str(paths.CHECKPOINT_DIR))
@@ -1541,6 +1627,10 @@ if __name__ == '__main__':
     parser.add_argument('--ctrl_update_saturation', type=str, default='off', choices=['off', 'on'], help="Control update saturation (not implemented).")
     parser.add_argument('--ctrl_warmup_steps', type=int, default=0, help="Warmup steps before adaptation.")
     
+    # === Perturbation experiment args ===
+    parser.add_argument('--n_memory_tokens', type=int, default=4, help="Number of persistent memory tokens (precision_hybrid_memory only).")
+    parser.add_argument('--multistep_aux_weight', type=float, default=0.1, help="Weight for multi-step prediction auxiliary loss (precision_hybrid_multistep only).")
+    parser.add_argument('--skip_initial_eval', action='store_true', help="Skip the evaluation at step 0 to speed up training start.")
     # === NEW: Relational Learning System ===
     
     # === ENCODER-DECODER ARCHITECTURE ===
@@ -1628,7 +1718,7 @@ if __name__ == '__main__':
             args.n_layers = StandardPlusConfig.n_layers
         if args.n_heads is None:
             args.n_heads = StandardPlusConfig.n_heads
-    elif args.model_type in ('precision', 'precision_token', 'precision_hybrid'):
+    elif args.model_type in _PRECISION_ALL_TYPES:
         if args.d_model is None:
             args.d_model = PPConfig_Internal.d_model
         if args.n_layers is None:
@@ -1658,7 +1748,7 @@ if __name__ == '__main__':
     print(f"max_iters         : {args.max_iters}")
     print(f"eval_interval     : {args.eval_interval}")
     print(f"seed              : {args.seed}")
-    if args.model_type == 'precision_hybrid':
+    if args.model_type in _PRECISION_HYBRID_TYPES:
         print(f"td_loss_weight    : {args.td_loss_weight}")
         if args.td_loss_w_pred is not None:
             print(f"td_loss_w_pred    : {args.td_loss_w_pred}")

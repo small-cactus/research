@@ -122,26 +122,144 @@ def _clamp_log(x: torch.Tensor, min_log: float, max_log: float) -> torch.Tensor:
 def _sigmoid(x: torch.Tensor) -> torch.Tensor:
     return torch.sigmoid(x)
 
+# Helper to disable compilation for recurrent loops (forces graph break)
+def _disable_compile(fn):
+    if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
+        return torch.compiler.disable(fn)
+    elif hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "disable"):
+        return torch._dynamo.disable(fn)
+    return fn
 
 def _causal_ema_scan(x: torch.Tensor, lam: float, x0: Optional[torch.Tensor] = None) -> torch.Tensor:
     """
-    Causal EMA over sequence dimension.
-    x: [B, T, 1]
-    lam in [0,1]
-    x0: [B, 1, 1] initial state (optional, default zeros)
-    returns: [B, T, 1]
+    Parallel causal EMA scan using log-time associative scan (Hillis-Steele).
+    y[t] = (1-lam)*y[t-1] + lam*x[t]
     """
-    B, T, _ = x.shape
-    y = torch.zeros_like(x)
-    prev = torch.zeros((B, 1, 1), device=x.device, dtype=x.dtype) if x0 is None else x0
-    for t in range(T):
-        prev = (1.0 - lam) * prev + lam * x[:, t:t+1, :]
-        y[:, t:t+1, :] = prev
+    B, T, D = x.shape
+    alpha = 1.0 - lam
+    
+    # Base term: lam * x[t]
+    y = lam * x
+    
+    # Perform parallel scan with doubling
+    cur_alpha = alpha
+    t_step = 1
+    while t_step < T:
+        y[:, t_step:, :] = y[:, t_step:, :] + cur_alpha * y[:, :-t_step, :]
+        cur_alpha = cur_alpha * cur_alpha
+        t_step *= 2
+        
+    if x0 is not None:
+        t_idx = torch.arange(1, T + 1, device=x.device, dtype=x.dtype).view(1, T, 1)
+        decay = torch.pow(alpha, t_idx)
+        y = y + decay * x0
+        
     return y
 
 
-@torch.jit.script
-def _control_scan(
+@_disable_compile
+def _k_slew_scan(K: torch.Tensor, delta: float) -> torch.Tensor:
+    """Slew-rate limiter: clamp consecutive changes to ±delta."""
+    B, T, D = K.shape
+    out = torch.zeros_like(K)
+    prev = K[:, 0:1, :]
+    out[:, 0:1, :] = prev
+    for t in range(1, T):
+        cur = K[:, t:t+1, :]
+        prev = torch.clamp(cur, prev - delta, prev + delta)
+        out[:, t:t+1, :] = prev
+    return out
+
+
+# ------------------------------------------------------------------------------
+# Chunked Scan Implementation (Balances Compile Time vs Runtime)
+# ------------------------------------------------------------------------------
+
+def _control_scan_block(
+    e_blk: torch.Tensor,
+    phi_blk: torch.Tensor,
+    G_blk: torch.Tensor,
+    logR: torch.Tensor,
+    P: torch.Tensor,
+    M: torch.Tensor,
+    V: torch.Tensor,
+    E: torch.Tensor,
+    lam_E: float,
+    lam_M: float,
+    lam_V: float,
+    eta_R: float,
+    alpha: float,
+    beta: float,
+    gamma: float,
+    v0: float,
+    Q0: float,
+    Q1: float,
+    min_var: float,
+    max_log_var: float,
+):
+    """
+    Fixed-size block scan for torch.compile.
+    Unrolls a small loop (size S) into a fused kernel.
+    """
+    B, S, _ = e_blk.shape
+    K_blk = torch.empty_like(e_blk)
+    z2_blk = torch.empty_like(e_blk)
+    c_blk = torch.empty_like(e_blk)
+    Rm_blk = torch.empty_like(e_blk)
+    Rp_blk = torch.empty_like(e_blk)
+    P_blk = torch.empty_like(e_blk)
+    M_blk = torch.empty_like(e_blk)
+    V_blk = torch.empty_like(e_blk)
+    E_blk = torch.empty_like(e_blk)
+
+    for t in range(S):
+        R_minus = torch.exp(logR)
+        R_minus = torch.clamp(R_minus, min=min_var)
+
+        e_t = e_blk[:, t:t+1, :]
+        phi_t = phi_blk[:, t:t+1, :]
+        G_t = G_blk[:, t:t+1, :]
+
+        z2 = e_t / R_minus
+
+        E = (1.0 - lam_E) * E + lam_E * phi_t
+        M = (1.0 - lam_M) * M + lam_M * z2
+        diff = z2 - 1.0
+        V = (1.0 - lam_V) * V + lam_V * (diff * diff)
+        V = torch.clamp(V, min=0.0)
+
+        c = _sigmoid(alpha * (M - beta) + gamma * (V - v0))
+
+        Q = Q0 + Q1 * c
+        P_prior = P + Q
+        denom = P_prior + R_minus
+        K = P_prior / torch.clamp(denom, min=min_var)
+
+        update = E * G_t * diff
+        logR = torch.clamp(logR + eta_R * update, -max_log_var, max_log_var)
+        R_plus = torch.exp(logR)
+
+        P = torch.clamp((1.0 - K) * P_prior, min=min_var)
+
+        K_blk[:, t:t+1, :] = K
+        z2_blk[:, t:t+1, :] = z2
+        c_blk[:, t:t+1, :] = c
+        Rm_blk[:, t:t+1, :] = R_minus
+        Rp_blk[:, t:t+1, :] = R_plus
+        P_blk[:, t:t+1, :] = P
+        M_blk[:, t:t+1, :] = M
+        V_blk[:, t:t+1, :] = V
+        E_blk[:, t:t+1, :] = E
+
+    return K_blk, z2_blk, c_blk, Rm_blk, Rp_blk, P_blk, M_blk, V_blk, E_blk, logR, P, M, V, E
+
+
+# Compile the block function once
+# fullgraph=True ensures no graph breaks inside the block
+_compiled_control_scan_block = torch.compile(_control_scan_block, fullgraph=True)
+
+
+def _control_scan_chunked(
     e_seq: torch.Tensor,
     phi_seq: torch.Tensor,
     G_seq: torch.Tensor,
@@ -161,10 +279,23 @@ def _control_scan(
     Q0: float,
     Q1: float,
     min_var: float,
-    max_log_var: float
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    max_log_var: float,
+    S: int = 64
+) -> Tuple[torch.Tensor, ...]:
+    """
+    Chunked scan wrapper.
+    Iterates over T in blocks of size S, calling the compiled block function.
+    """
     B, T, _ = e_seq.shape
+    
+    # Initialize states
+    logR = _clamp_log(init_R, -max_log_var, max_log_var)
+    P = torch.clamp(init_P, min=min_var)
+    M = init_M
+    V = torch.clamp(init_V, min=0.0)
+    E = torch.clamp(init_E, min=0.0)
 
+    # Pre-allocate output tensors
     K_seq = torch.empty_like(e_seq)
     z2_seq = torch.empty_like(e_seq)
     c_seq = torch.empty_like(e_seq)
@@ -175,25 +306,68 @@ def _control_scan(
     V_seq = torch.empty_like(e_seq)
     E_seq = torch.empty_like(e_seq)
 
-    logR = _clamp_log(init_R, -max_log_var, max_log_var)
-    P = torch.clamp(init_P, min=min_var)
-    M = init_M
-    V = torch.clamp(init_V, min=0.0)
-    E = torch.clamp(init_E, min=0.0)
+    # Pad if T is not divisible by S
+    pad_len = (S - (T % S)) % S
+    if pad_len > 0:
+        # Simple zero padding (or repeat last? zero is reasonably safe for e/phi/G inputs)
+        # Actually for e/phi/G, we want neutral values. 
+        # But since we discard the output, it doesn't matter for the *result*, 
+        # only that the state update might be affected if we carry it over?
+        # NO, we shouldn't update state on padding!
+        # Alternative: Just run the last partial block in eager mode or padded.
+        # Padding inputs with 0 might affect state (E decays, etc).
+        # Better strategy: Run main chunks, then finish with eager for the remainder.
+        pass
+    
+    # Simple chunking loop
+    n_chunks = T // S
+    remainder = T % S
+    
+    for i in range(n_chunks):
+        start = i * S
+        end = start + S
+        
+        (
+            K_blk, z2_blk, c_blk, Rm_blk, Rp_blk, P_blk, M_blk, V_blk, E_blk,
+            logR, P, M, V, E
+        ) = _compiled_control_scan_block(
+            e_seq[:, start:end, :],
+            phi_seq[:, start:end, :],
+            G_seq[:, start:end, :],
+            logR, P, M, V, E,
+            lam_E, lam_M, lam_V, eta_R, alpha, beta, gamma,
+            v0, Q0, Q1, min_var, max_log_var
+        )
+        
+        K_seq[:, start:end, :] = K_blk
+        z2_seq[:, start:end, :] = z2_blk
+        c_seq[:, start:end, :] = c_blk
+        Rm_seq[:, start:end, :] = Rm_blk
+        Rp_seq[:, start:end, :] = Rp_blk
+        P_seq[:, start:end, :] = P_blk
+        M_seq[:, start:end, :] = M_blk
+        V_seq[:, start:end, :] = V_blk
+        E_seq[:, start:end, :] = E_blk
 
-    t = 0
-    while t < T:
-        iter_end = t + 4
-        if iter_end > T:
-            iter_end = T
-
-        while t < iter_end:
+    if remainder > 0:
+        # Run remaining steps eagerly (no need to compile for variable/small size)
+        start = n_chunks * S
+        
+        # ... logic for remainder ... 
+        # Re-using the logic from _control_scan eager implementation for single steps?
+        # Or just manual loop here.
+        # Eager loop is fine for <64 steps.
+        for t in range(remainder):
+             # (Copy-paste logic from block scan, effectively)
+             # To avoid code duplication, we could call an uncompiled block of size remainder 
+             # but block func assumes fixed size loops typically for optimal compile.
+             
             R_minus = torch.exp(logR)
             R_minus = torch.clamp(R_minus, min=min_var)
 
-            e_t = e_seq[:, t:t+1, :]
-            phi_t = phi_seq[:, t:t+1, :]
-            G_t = G_seq[:, t:t+1, :]
+            e_t = e_seq[:, start+t:start+t+1, :]
+            phi_t = phi_seq[:, start+t:start+t+1, :]
+            G_t = G_seq[:, start+t:start+t+1, :]
 
             z2 = e_t / R_minus
 
@@ -216,19 +390,50 @@ def _control_scan(
 
             P = torch.clamp((1.0 - K) * P_prior, min=min_var)
 
-            K_seq[:, t:t+1, :] = K
-            z2_seq[:, t:t+1, :] = z2
-            c_seq[:, t:t+1, :] = c
-            Rm_seq[:, t:t+1, :] = R_minus
-            Rp_seq[:, t:t+1, :] = R_plus
-            P_seq[:, t:t+1, :] = P
-            M_seq[:, t:t+1, :] = M
-            V_seq[:, t:t+1, :] = V
-            E_seq[:, t:t+1, :] = E
-
-            t += 1
+            K_seq[:, start+t:start+t+1, :] = K
+            z2_seq[:, start+t:start+t+1, :] = z2
+            c_seq[:, start+t:start+t+1, :] = c
+            Rm_seq[:, start+t:start+t+1, :] = R_minus
+            Rp_seq[:, start+t:start+t+1, :] = R_plus
+            P_seq[:, start+t:start+t+1, :] = P
+            M_seq[:, start+t:start+t+1, :] = M
+            V_seq[:, start+t:start+t+1, :] = V
+            E_seq[:, start+t:start+t+1, :] = E
 
     return K_seq, z2_seq, c_seq, Rm_seq, Rp_seq, P_seq, M_seq, V_seq, E_seq
+
+
+@_disable_compile
+def _control_scan(
+    e_seq: torch.Tensor,
+    phi_seq: torch.Tensor,
+    G_seq: torch.Tensor,
+    init_R: torch.Tensor,
+    init_P: torch.Tensor,
+    init_M: torch.Tensor,
+    init_V: torch.Tensor,
+    init_E: torch.Tensor,
+    lam_E: float,
+    lam_M: float,
+    lam_V: float,
+    eta_R: float,
+    alpha: float,
+    beta: float,
+    gamma: float,
+    v0: float,
+    Q0: float,
+    Q1: float,
+    min_var: float,
+    max_log_var: float
+) -> Tuple[torch.Tensor, ...]:
+    # Use chunked scan with block size 64
+    return _control_scan_chunked(
+        e_seq, phi_seq, G_seq,
+        init_R, init_P, init_M, init_V, init_E,
+        lam_E, lam_M, lam_V, eta_R, alpha, beta, gamma,
+        v0, Q0, Q1, min_var, max_log_var,
+        S=64
+    )
 
 
 class CausalSelfAttention(nn.Module):
@@ -243,6 +448,7 @@ class CausalSelfAttention(nn.Module):
         self.attn_drop = nn.Dropout(cfg.dropout)
         self.resid_drop = nn.Dropout(cfg.dropout)
 
+        # Causal mask no longer needed for SDPA but keep if used elsewhere
         mask = torch.tril(torch.ones(cfg.max_seq_len, cfg.max_seq_len)).view(1, 1, cfg.max_seq_len, cfg.max_seq_len)
         self.register_buffer("causal_mask", mask, persistent=False)
 
@@ -258,14 +464,14 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, H, self.d_head).transpose(1, 2)
         v = v.view(B, T, H, self.d_head).transpose(1, 2)
 
-        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_head)
-        mask = self.causal_mask[:, :, :T, :T]
-        scores = scores.masked_fill(mask == 0, float("-inf"))
+        # Optimized Scaled Dot Product Attention
+        # is_causal=True handles masking automatically and efficiently
+        out = F.scaled_dot_product_attention(
+            q, k, v,
+            dropout_p=self.cfg.dropout if self.training else 0.0,
+            is_causal=True
+        )
 
-        attn = F.softmax(scores, dim=-1)
-        attn = self.attn_drop(attn)
-
-        out = attn @ v
         out = out.transpose(1, 2).contiguous().view(B, T, D)
         out = self.resid_drop(self.proj(out))
         return out
@@ -276,16 +482,12 @@ class MLP(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.fc1 = nn.Linear(cfg.d_model, cfg.d_ff)
+        self.act = nn.GELU()
         self.fc2 = nn.Linear(cfg.d_ff, cfg.d_model)
         self.drop = nn.Dropout(cfg.dropout)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.fc1(x)
-        x = F.gelu(x)
-        x = self.drop(x)
-        x = self.fc2(x)
-        x = self.drop(x)
-        return x
+    def forward(self, x):
+        return self.drop(self.fc2(self.act(self.fc1(x))))
 
 
 class PPBlock(nn.Module):
@@ -302,7 +504,9 @@ class PPBlock(nn.Module):
         self.pred_attn = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.pred_mlp = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
 
-
+        # "Predictive" heads (small linear probes)
+        # Init predictive heads near identity or zero? 
+        # Codebase default is likely random, but keeping as is.
 
     def _gated_fuse(
         self,
@@ -312,7 +516,8 @@ class PPBlock(nn.Module):
         G_seq: torch.Tensor,    # [B,T,1]
         init_states: Dict[str, torch.Tensor],  # keys: R,P,M,V,E each [B,1,1]
         delta_e_seq: Optional[torch.Tensor] = None,  # [B,T,1]
-    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        return_full_states: bool = False  # OPTIMIZATION: Conditional return
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
         eps = u - u_hat
         e_int = (eps * eps).mean(dim=-1, keepdim=True)            # [B,T,1]
 
@@ -398,6 +603,7 @@ class PPBlock(nn.Module):
         else:
             e_g, phi_g, G_g = e, phi, G_seq
 
+        # Call the new chunked scan
         K_seq, z2_seq, c_seq, Rm_seq, Rp_seq, P_seq, M_seq, V_seq, E_seq = _control_scan(
             e_seq=e_g,
             phi_seq=phi_g,
@@ -425,15 +631,7 @@ class PPBlock(nn.Module):
         if self.cfg.ctrl_K_slew_limit is not None:
             delta = float(self.cfg.ctrl_K_slew_limit)
             if delta > 0:
-                B, T, _ = K_apply.shape
-                limited = torch.zeros_like(K_apply)
-                prev = K_apply[:, 0:1, :]
-                limited[:, 0:1, :] = prev
-                for t in range(1, T):
-                    cur = K_apply[:, t:t+1, :]
-                    prev = torch.clamp(cur, prev - delta, prev + delta)
-                    limited[:, t:t+1, :] = prev
-                K_apply = limited
+                K_apply = _k_slew_scan(K_apply, delta)
         if self.cfg.ctrl_K_min is not None or self.cfg.ctrl_K_max is not None:
             kmin = self.cfg.ctrl_K_min if self.cfg.ctrl_K_min is not None else 0.0
             kmax = self.cfg.ctrl_K_max if self.cfg.ctrl_K_max is not None else 1.0
@@ -475,20 +673,23 @@ class PPBlock(nn.Module):
         if hyb_token_scale_mean is not None:
             aux["hybrid_token_scale_mean"] = hyb_token_scale_mean
 
-        aux_full = {
-            "e": e.detach(),
-            "e_int": e_int.detach(),
-            "phi": phi.detach(),
-            "z2": z2_seq.detach(),
-            "K": K_seq.detach(),
-            "c": c_seq.detach(),
-            "R_minus": Rm_seq.detach(),
-            "R_plus": Rp_seq.detach(),
-            "P": P_seq.detach(),
-            "M": M_seq.detach(),
-            "V": V_seq.detach(),
-            "E": E_seq.detach(),
-        }
+        # OPTIMIZATION: Only build full dict if requested
+        aux_full = {}
+        if return_full_states:
+            aux_full = {
+                "e": e.detach(),
+                "e_int": e_int.detach(),
+                "phi": phi.detach(),
+                "z2": z2_seq.detach(),
+                "K": K_seq.detach(),
+                "c": c_seq.detach(),
+                "R_minus": Rm_seq.detach(),
+                "R_plus": Rp_seq.detach(),
+                "P": P_seq.detach(),
+                "M": M_seq.detach(),
+                "V": V_seq.detach(),
+                "E": E_seq.detach(),
+            }
 
         return s_new, aux, aux_full
 
@@ -521,7 +722,7 @@ class PPBlock(nn.Module):
         }
 
         attn_delta = delta_e_attn if delta_e_attn is not None else delta_e_seq
-        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_attn, delta_e_seq=attn_delta)
+        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_attn, delta_e_seq=attn_delta, return_full_states=return_full_states)
         aux_all.update({f"attn_{k}": v for k, v in aux.items()})
         if return_full_states:
             for k, v in aux_full.items():
@@ -541,7 +742,7 @@ class PPBlock(nn.Module):
         }
 
         mlp_delta = delta_e_mlp if delta_e_mlp is not None else delta_e_seq
-        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_mlp, delta_e_seq=mlp_delta)
+        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_mlp, delta_e_seq=mlp_delta, return_full_states=return_full_states)
         aux_all.update({f"mlp_{k}": v for k, v in aux.items()})
         if return_full_states:
             for k, v in aux_full.items():

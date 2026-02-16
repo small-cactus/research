@@ -9,6 +9,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+# Helper to disable compilation for recurrent loops (forces graph break)
+def _disable_compile(fn):
+    if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
+        return torch.compiler.disable(fn)
+    elif hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "disable"):
+        return torch._dynamo.disable(fn)
+    return fn
+
+
 @dataclass
 class TrajectoryDoubtConfig:
     d_model: int
@@ -147,6 +156,8 @@ class TrajectoryDoubt(nn.Module):
         else:
             raise ValueError(f"Unknown TrajectoryDoubt variant: {cfg.variant}")
 
+
+
     def forward(self, h: torch.Tensor, compute_loss: bool = False) -> Dict[str, torch.Tensor]:
         if self.cfg.variant == "regime_v2":
             return self._forward_regime_v2(h, compute_loss=compute_loss)
@@ -154,7 +165,11 @@ class TrajectoryDoubt(nn.Module):
             return self._forward_sticky_hmm(h, compute_loss=compute_loss)
         return self._forward_legacy(h, compute_loss=compute_loss)
 
+    @_disable_compile
     def _forward_legacy(self, h: torch.Tensor, compute_loss: bool = False) -> Dict[str, torch.Tensor]:
+        # Explicit graph break as fallback
+        if hasattr(torch, "_dynamo"):
+            torch._dynamo.graph_break()
         if self.cfg.detach_h:
             h = h.detach()
         proj = self.proj(h)
@@ -321,7 +336,11 @@ class TrajectoryDoubt(nn.Module):
 
         return aux
 
+    @_disable_compile
     def _forward_regime_v2(self, h: torch.Tensor, compute_loss: bool = False) -> Dict[str, torch.Tensor]:
+        # Explicit graph break as fallback
+        if hasattr(torch, "_dynamo"):
+            torch._dynamo.graph_break()
         if self.cfg.detach_h:
             h = h.detach()
         proj = self.proj(h)
@@ -541,7 +560,11 @@ class TrajectoryDoubt(nn.Module):
 
         return aux
 
+    @_disable_compile
     def _forward_sticky_hmm(self, h: torch.Tensor, compute_loss: bool = False) -> Dict[str, torch.Tensor]:
+        # Explicit graph break as fallback
+        if hasattr(torch, "_dynamo"):
+            torch._dynamo.graph_break()
         if self.cfg.detach_h:
             h = h.detach()
         proj = self.proj(h)
