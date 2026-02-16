@@ -57,9 +57,14 @@ cfg = PPHybridGateMemoryConfig(
     td_variant="sticky_hmm",
 )
 model = PPTransformerLMHybridGateMemory(cfg).cuda()
-# Compile model
-print("Compiling model...")
-model = torch.compile(model)
+# For hybrid TD models, full-model compile creates many graph fragments and
+# very long compile times; production train/eval compile only the fused scan.
+full_model_compile = os.environ.get("PP_FULL_MODEL_COMPILE", "0") == "1"
+if full_model_compile:
+    print("Compiling full model...")
+    model = torch.compile(model)
+else:
+    print("Skipping full-model compile for hybrid TD benchmark (using fused scan compile only).")
 
 # Run forward pass (lazy compilation happens here)
 t0 = time.time()
@@ -68,7 +73,7 @@ print("Running first training step (triggers compilation)...")
 optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
 
 try:
-    with torch.cuda.amp.autocast(dtype=torch.bfloat16):
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         logits, aux = model(x, return_aux=True, return_td_loss=True)
         # Mock loss
         loss = logits.mean() + aux.get("td_loss", 0.0)

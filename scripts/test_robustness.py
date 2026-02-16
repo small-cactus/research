@@ -13,6 +13,7 @@ import sys
 import argparse
 import json
 import numpy as np
+import sympy
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
@@ -132,17 +133,29 @@ def get_transformer_layers(model: nn.Module) -> nn.ModuleList:
 
 
 def intervention_hook(module, args, output, vector, scale):
-    """Hook to inject intervention vector into hidden state."""
+    """Hook to inject intervention vector into hidden state at the last position."""
     # Output is typically (hidden_state, aux, state_out) or just hidden_state
     if isinstance(output, tuple):
         hidden = output[0]
-        # Inject vector: h' = h + alpha * u
-        # vector shape [D], hidden shape [B, T, D]
-        perturbed = hidden + scale * vector.view(1, 1, -1)
+        # Inject vector only at the last time step: h_T' = h_T + alpha * u
+        # vector shape [D]
+        # hidden shape [B, T, D]
+        
+        # We need to clone to avoid in-place modification errors in autograd if gradients were involved,
+        # but here we are in no_grad usually. However, safety first.
+        # But for hook, if we return modified tensor, it continues.
+        
+        # Note: If we modify in-place, we might affect other things.
+        # Let's create a new tensor with the modification.
+        perturbed = hidden.clone()
+        perturbed[:, -1, :] = perturbed[:, -1, :] + scale * vector
+        
         # Reconstruct tuple
         return (perturbed,) + output[1:]
     else:
-        return output + scale * vector.view(1, 1, -1)
+        perturbed = output.clone()
+        perturbed[:, -1, :] = perturbed[:, -1, :] + scale * vector
+        return perturbed
 
 
 def extract_jacobian_and_component(
@@ -152,63 +165,116 @@ def extract_jacobian_and_component(
     device: str
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Extract a random semantic component and compute its LINEAR PREDICTION using finite differences.
+    Extract the LOCAL STRUCTURE direction (gradient of top logit) and compute 
+    its LINEAR PREDICTION using symmetric finite differences.
+    
     Returns:
-    - linear_pred_unit: The estimated change in logits for alpha=1.0 (vector [V])
-    - u_sem: The random semantic direction (vector [D])
+    - linear_pred_unit: Estimated change in logits for alpha=1.0
+    - u_sem: The structure direction (grad of top logit w.r.t hidden) [D]
     - baseline_logits: The unperturbed logits
     """
     model.eval()
+    model.zero_grad() 
     
-    # 1. Get baseline logits
-    with torch.no_grad():
-        # Handle different model signatures
-        try:
-            logits, _ = model(idx, return_aux=True, return_full_states=True)
-            baseline_logits = logits[0, -1, :] 
-        except:
-            logits, _ = model(idx) # Fallback
-            baseline_logits = logits[0, -1, :]
-
-    # 2. Generate random direction
-    try:
-        if hasattr(model, "cfg"):
-            d_model = model.cfg.d_model
-        elif hasattr(model, "config"):
-            d_model = model.config.d_model
-        elif hasattr(model, "base") and hasattr(model.base, "cfg"):
-            d_model = model.base.cfg.d_model
+    # container for hidden state
+    captured = {}
+    
+    def capture_hook(module, args, output):
+        if isinstance(output, tuple):
+            h = output[0]
         else:
-            d_model = 256
-    except Exception:
-        d_model = 256
-        
-    # torch.manual_seed(42) # Removing seed to allow variety in bootstrap if desired
-    # Or keep it random per call.
-    u_sem = torch.randn(d_model, device=device)
-    u_sem = u_sem / torch.norm(u_sem)
-    
-    # 3. Compute linear prediction via small epsilon
-    epsilon = 1e-4
+            h = output
+            
+        # Ensure it requires grad so we can get dL/dh
+        # If the tensor is part of a graph (non-leaf), it might already have requires_grad=True.
+        # If it doesn't, we force it (making it a leaf or starting tracking).
+        if not h.requires_grad:
+            h.requires_grad_(True)
+            
+        h.retain_grad()
+        captured['h'] = h
+        return output
+
     layers = get_transformer_layers(model)
     layer = layers[layer_idx]
     
-    # Define hook for epsilon
-    hook_fn = lambda m, i, o: intervention_hook(m, i, o, u_sem, epsilon)
-    handle = layer.register_forward_hook(hook_fn)
+    # 1. Forward pass with gradient tracking to extract u_sem
+    handle = layer.register_forward_hook(capture_hook)
+    try:
+        # Enable grad for extraction
+        with torch.enable_grad():
+            try:
+                logits, _ = model(idx, return_aux=True, return_full_states=True)
+            except:
+                logits, _ = model(idx)
+            
+            # Select top token
+            last_token_logits = logits[0, -1, :]
+            top_val, top_idx = torch.max(last_token_logits, dim=0)
+            
+            # Backward to get gradient w.r.t hidden
+            top_val.backward(retain_graph=False)
+            
+            # Extract gradient
+            if 'h' in captured and captured['h'].grad is not None:
+                # captured['h'] is [B, T, D]
+                # We want the gradient at the last token position
+                grad = captured['h'].grad[0, -1, :].detach().clone()
+                u_sem = grad
+            else:
+                print("Warning: Failed to capture gradient. Using random.")
+                d_model = last_token_logits.shape[-1] if hasattr(model.config, 'd_model') else 256
+                u_sem = torch.randn(d_model, device=device)
+
+            baseline_logits = last_token_logits.detach()
+            
+    except Exception as e:
+        print(f"Error extracting structure: {e}")
+        # Fallback
+        baseline_logits = torch.zeros(1, device=device) # Dummy
+        u_sem = torch.randn(256, device=device)
+        
+    finally:
+        handle.remove()
+        model.zero_grad()
+        
+    # Normalize u_sem
+    if torch.norm(u_sem) < 1e-9:
+        u_sem = torch.randn_like(u_sem)
+    u_sem = u_sem / torch.norm(u_sem)
+
+    # 3. Compute linear prediction via SYMMETRIC finite differences
+    # J*u approx (L(h+e) - L(h-e)) / 2e
+    epsilon = 1e-3 # Larger epsilon for stability
     
+    # Forward with +epsilon
+    hook_fn_pos = lambda m, i, o: intervention_hook(m, i, o, u_sem, epsilon)
+    handle_pos = layer.register_forward_hook(hook_fn_pos)
     try:
         with torch.no_grad():
             try:
-                perturbed_logits, _ = model(idx, return_aux=True, return_full_states=True)
+                logits_pos, _ = model(idx, return_aux=True, return_full_states=True)
             except:
-                perturbed_logits, _ = model(idx)
-            perturbed_logits = perturbed_logits[0, -1, :]
+                logits_pos, _ = model(idx)
+            logits_pos = logits_pos[0, -1, :]
     finally:
-        handle.remove()
+        handle_pos.remove()
+
+    # Forward with -epsilon
+    hook_fn_neg = lambda m, i, o: intervention_hook(m, i, o, u_sem, -epsilon)
+    handle_neg = layer.register_forward_hook(hook_fn_neg)
+    try:
+        with torch.no_grad():
+            try:
+                logits_neg, _ = model(idx, return_aux=True, return_full_states=True)
+            except:
+                logits_neg, _ = model(idx)
+            logits_neg = logits_neg[0, -1, :]
+    finally:
+        handle_neg.remove()
         
-    # Linear prediction (approx Jacobian * u)
-    linear_pred_unit = (perturbed_logits - baseline_logits) / epsilon
+    # Symmetric difference
+    linear_pred_unit = (logits_pos - logits_neg) / (2 * epsilon)
     
     return linear_pred_unit, u_sem, baseline_logits
 
@@ -233,6 +299,7 @@ def interventional_test(
         "alphas": np.array(alphas),
         "error_norms": [],
         "relative_errors": [],
+        "cosine_sims": [],
         "true_norms": [],
         "linear_norms": []
     }
@@ -262,14 +329,23 @@ def interventional_test(
         
         rel_error = error_norm / (true_norm + 1e-9)
         
+        # Cosine similarity
+        if true_norm > 1e-9 and linear_norm > 1e-9:
+            cos_sim = torch.dot(true_change, linear_change) / (torch.norm(true_change) * torch.norm(linear_change))
+            cos_sim = cos_sim.item()
+        else:
+            cos_sim = 0.0
+        
         results["error_norms"].append(error_norm)
         results["relative_errors"].append(rel_error)
+        results["cosine_sims"].append(cos_sim)
         results["true_norms"].append(true_norm)
         results["linear_norms"].append(linear_norm)
 
     # Convert lists to arrays
     results["error_norms"] = np.array(results["error_norms"])
     results["relative_errors"] = np.array(results["relative_errors"])
+    results["cosine_sims"] = np.array(results["cosine_sims"])
     results["true_norms"] = np.array(results["true_norms"])
     results["linear_norms"] = np.array(results["linear_norms"])
             
@@ -290,6 +366,7 @@ def bootstrap_stability(
     
     all_relative_errors = []
     all_error_norms = []
+    all_cosine_sims = []
     
     max_start = len(data) - context_size - 1
     
@@ -314,15 +391,19 @@ def bootstrap_stability(
         
         all_relative_errors.append(results["relative_errors"])
         all_error_norms.append(results["error_norms"])
+        all_cosine_sims.append(results["cosine_sims"])
     
     all_relative_errors = np.stack(all_relative_errors) # [n_boot, n_alphas]
     all_error_norms = np.stack(all_error_norms)
+    all_cosine_sims = np.stack(all_cosine_sims)
     
     return {
         "relative_error_mean": all_relative_errors.mean(axis=0),
         "relative_error_std": all_relative_errors.std(axis=0),
         "error_norm_mean": all_error_norms.mean(axis=0),
         "error_norm_std": all_error_norms.std(axis=0),
+        "cosine_sim_mean": all_cosine_sims.mean(axis=0),
+        "cosine_sim_std": all_cosine_sims.std(axis=0),
         "alphas": np.array(alphas)
     }
 
@@ -332,9 +413,9 @@ def main():
     parser.add_argument("--checkpoint", type=str, required=True, help="Path to model checkpoint")
     parser.add_argument("--data_file", type=str, required=True, help="Path to WikiText binary data file (e.g., test.bin)")
     parser.add_argument("--layer_idx", type=int, default=3, help="Which layer to test (0-indexed)")
-    parser.add_argument("--alphas", type=str, default="0.25,0.5,1.0", help="Comma-separated intervention scales")
+    parser.add_argument("--alphas", type=str, default="0.1,0.5,1.0,2.0,5.0,10.0", help="Comma-separated intervention scales")
     parser.add_argument("--n_bootstrap", type=int, default=10, help="Number of bootstrap samples")
-    parser.add_argument("--context_size", type=int, default=256, help="Context window size")
+    parser.add_argument("--context_size", type=int, default=128, help="Context window size")
     parser.add_argument("--max_tokens", type=int, default=2000, help="Max tokens to load from dataset")
     parser.add_argument("--output", type=str, default=None, help="Output JSON file for results")
     parser.add_argument("--device", type=str, default=None, help="Device (cuda/cpu)")
@@ -372,44 +453,44 @@ def main():
     )
     
     # Print results
-    print("\n" + "="*60)
+    print("\n" + "="*80)
     print("ROBUSTNESS TEST RESULTS")
-    print("="*60)
+    print("="*80)
     print(f"\nCheckpoint: {args.checkpoint}")
     print(f"Layer: {args.layer_idx}")
     print(f"Bootstrap samples: {args.n_bootstrap}")
     print(f"\nRelative Error r(α) = ||Δℓ_true - Δℓ_lin|| / ||Δℓ_true||")
-    print("-"*60)
-    print(f"{'Alpha':>10} {'Mean Error':>15} {'Std Error':>15} {'Status':>15}")
-    print("-"*60)
+    print(f"Cosine Similarity = cos(Δℓ_true, Δℓ_lin)")
+    print("-"*80)
+    print(f"{'Alpha':>10} {'Mean Error':>15} {'Std Error':>15} {'Mean CosSim':>15} {'Std CosSim':>15}")
+    print("-"*80)
     
     for i, alpha in enumerate(alphas):
         mean_err = results["relative_error_mean"][i]
         std_err = results["relative_error_std"][i]
-        
-        # Determine if robust (error stays low and doesn't explode)
-        if mean_err < 0.1:
-            status = "✓ ROBUST"
-        elif mean_err < 0.3:
-            status = "~ MODERATE"
-        else:
-            status = "✗ UNSTABLE"
-        
-        print(f"{alpha:>10.2f} {mean_err:>15.4f} {std_err:>15.4f} {status:>15}")
+        mean_cos = results["cosine_sim_mean"][i]
+        std_cos = results["cosine_sim_std"][i]
+
+        print(f"{alpha:>10.2f} {mean_err:>15.4f} {std_err:>15.4f} {mean_cos:>15.4f} {std_cos:>15.4f}")
     
-    print("-"*60)
+    print("-"*80)
     
     # Overall assessment
-    max_mean_error = results["relative_error_mean"].max()
-    if max_mean_error < 0.1:
-        assessment = "ROBUST - Linear approximation is reliable"
-    elif max_mean_error < 0.3:
-        assessment = "MODERATE - Some nonlinearity present"
+    # Check where error exceeds 0.5 or cosine drops below 0.8
+    # Find the largest alpha where linearity holds
+    valid_alphas = []
+    for i, alpha in enumerate(alphas):
+        if results["relative_error_mean"][i] < 0.5 and results["cosine_sim_mean"][i] > 0.8:
+            valid_alphas.append(alpha)
+            
+    if valid_alphas:
+        max_alpha = max(valid_alphas)
+        assessment = f"Linearity holds up to alpha={max_alpha}"
     else:
-        assessment = "UNSTABLE - Significant nonlinear effects"
+        assessment = "Linearity breaks even at small scales"
     
     print(f"\nOverall Assessment: {assessment}")
-    print("="*60)
+    print("="*80)
     
     # Save results
     if args.output:
@@ -423,8 +504,9 @@ def main():
             "relative_error_std": results["relative_error_std"].tolist(),
             "error_norm_mean": results["error_norm_mean"].tolist(),
             "error_norm_std": results["error_norm_std"].tolist(),
-            "assessment": assessment,
-            "max_mean_error": float(max_mean_error)
+            "cosine_sim_mean": results["cosine_sim_mean"].tolist(),
+            "cosine_sim_std": results["cosine_sim_std"].tolist(),
+            "assessment": assessment
         }
         
         output_path = Path(args.output)

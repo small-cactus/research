@@ -931,8 +931,41 @@ def evaluate(args):
     model.to(device)
     if args.compile:
         if hasattr(torch, "compile"):
-            print("Compiling model with torch.compile (control scan is compiler-disabled).")
-            model = torch.compile(model)
+            if os.name == 'nt':
+                try:
+                    import torch._inductor.codecache as _codecache
+                    import threading
+                    from pathlib import Path
+
+                    def _write_atomic_win(path_, content, make_dirs=False, encode_utf_8=False):
+                        assert isinstance(content, (str, bytes))
+                        path = Path(path_)
+                        if make_dirs:
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_path = path.parent / f".{os.getpid()}.{threading.get_ident()}.tmp"
+                        write_mode = "w" if isinstance(content, str) else "wb"
+                        with tmp_path.open(write_mode, encoding="utf-8" if encode_utf_8 else None) as f:
+                            f.write(content)
+                        try:
+                            os.replace(str(tmp_path), str(path))  # atomic on Windows
+                        except OSError:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+
+                    _codecache.write_atomic = _write_atomic_win
+                    print("Applied Windows file-locking fix for torch.compile.")
+                except Exception as e:
+                    print(f"Warning: Could not apply Windows compile fix: {e}")
+            if args.model_type in _PRECISION_HYBRID_TYPES:
+                print(
+                    "Skipping full-model torch.compile for hybrid TD variants. "
+                    "Using fused control-scan kernel only to avoid multi-graph recompilation stalls."
+                )
+            else:
+                print("Compiling model with torch.compile (control scan is compiler-disabled).")
+                model = torch.compile(model)
         else:
             print("torch.compile not available; running without compilation.")
     model.eval()

@@ -113,6 +113,9 @@ class PPConfig:
     ctrl_K_min: Optional[float] = None
     ctrl_K_max: Optional[float] = None
     ctrl_warmup_steps: int = 0
+    # Chunk size for compiled control scan block.
+    # Smaller values lower first-compile latency at the cost of slightly more kernel launches.
+    control_scan_block_size: int = 16
 
 def _clamp_log(x: torch.Tensor, min_log: float, max_log: float) -> torch.Tensor:
     x = torch.clamp(x, min=1e-12)
@@ -254,8 +257,7 @@ def _control_scan_block(
     return K_blk, z2_blk, c_blk, Rm_blk, Rp_blk, P_blk, M_blk, V_blk, E_blk, logR, P, M, V, E
 
 
-# Compile the block function once
-# fullgraph=True ensures no graph breaks inside the block
+# Compile the block function once.
 _compiled_control_scan_block = torch.compile(_control_scan_block, fullgraph=True)
 
 
@@ -424,15 +426,16 @@ def _control_scan(
     Q0: float,
     Q1: float,
     min_var: float,
-    max_log_var: float
+    max_log_var: float,
+    S: int = 16,
 ) -> Tuple[torch.Tensor, ...]:
-    # Use chunked scan with block size 64
+    # Use chunked scan with configurable block size.
     return _control_scan_chunked(
         e_seq, phi_seq, G_seq,
         init_R, init_P, init_M, init_V, init_E,
         lam_E, lam_M, lam_V, eta_R, alpha, beta, gamma,
         v0, Q0, Q1, min_var, max_log_var,
-        S=64
+        S=max(4, int(S)),
     )
 
 
@@ -625,6 +628,7 @@ class PPBlock(nn.Module):
             Q1=self.cfg.Q1,
             min_var=self.cfg.min_var,
             max_log_var=self.cfg.max_log_var,
+            S=self.cfg.control_scan_block_size,
         )
 
         K_apply = K_seq.detach() if self.cfg.detach_gates else K_seq

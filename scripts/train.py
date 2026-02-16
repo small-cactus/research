@@ -1160,7 +1160,6 @@ def train(args):
                     import torch._inductor.codecache as _codecache
                     import threading
                     from pathlib import Path
-                    _orig_write_atomic = _codecache.write_atomic
 
                     def _write_atomic_win(path_, content, make_dirs=False, encode_utf_8=False):
                         assert isinstance(content, (str, bytes))
@@ -1183,8 +1182,14 @@ def train(args):
                     print("Applied Windows file-locking fix for torch.compile.")
                 except Exception as e:
                     print(f"Warning: Could not apply Windows compile fix: {e}")
-            print("Compiling model with torch.compile (control scan is compiler-disabled).")
-            model = torch.compile(model)
+            if args.model_type in _PRECISION_HYBRID_TYPES:
+                print(
+                    "Skipping full-model torch.compile for hybrid TD variants. "
+                    "Using fused control-scan kernel only to avoid multi-graph recompilation stalls."
+                )
+            else:
+                print("Compiling model with torch.compile (control scan is compiler-disabled).")
+                model = torch.compile(model)
         else:
             print("torch.compile not available; running without compilation.")
     trainable_params = [p for p in model.parameters() if p.requires_grad]
