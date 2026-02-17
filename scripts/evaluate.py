@@ -20,13 +20,14 @@ sys.path.insert(0, ROOT)
 from src.models.standard_transformer import StandardTransformer, StandardConfig
 from src.models.standard_transformer_plus import StandardPlusTransformer, StandardPlusConfig
 from src.models.precision_transformer_internal import PPTransformerLM as PPTransformerLM_Internal, PPConfig as PPConfig_Internal
+from src.models.precision_transformer_semantic import PPTransformerLMSemantic, PPSemanticConfig
 from src.data.generate_data import _arc2_task_generator, ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
 from src.utils import paths
 from src.utils.checkpoints import normalize_state_dict
 from src.data.midi_tokenizer import MidiTokenizerConfig, build_vocab
 
 _PRECISION_HYBRID_TYPES = ('precision_hybrid', 'precision_hybrid_memory', 'precision_hybrid_multistep')
-_PRECISION_ALL_TYPES = ('precision', 'precision_token') + _PRECISION_HYBRID_TYPES
+_PRECISION_ALL_TYPES = ('precision', 'precision_semantic', 'precision_token') + _PRECISION_HYBRID_TYPES
 
 
 
@@ -168,16 +169,23 @@ def _print_progress(prefix, current, total):
     sys.stderr.write(f"\r{prefix} [{bar}] {pct:3d}% ({current}/{total})")
     sys.stderr.flush()
 
-def _maybe_build_eval_cudagraph(model, model_type, device, block_size):
+def _maybe_build_eval_cudagraph(model, model_type, device, block_size, batch_size=1, precision_fast=False):
     if device != "cuda":
         return None
-    if model_type in _PRECISION_ALL_TYPES:
+    if model_type == "precision_semantic":
+        # Semantic model runs a two-pass control signal path; CUDA graph warmup
+        # is not used by its fast-eval branch and can trigger expensive tracing.
+        return None
+    if model_type in _PRECISION_ALL_TYPES and not precision_fast:
         return None
     try:
-        static_idx = torch.zeros((1, block_size), device=device, dtype=torch.long)
+        static_idx = torch.zeros((batch_size, block_size), device=device, dtype=torch.long)
 
         def _forward():
-            logits, _ = model(static_idx)
+            if model_type in _PRECISION_ALL_TYPES:
+                logits, _ = model(static_idx, return_aux=False, return_full_states=False)
+            else:
+                logits, _ = model(static_idx)
             return logits
 
         for _ in range(3):
@@ -566,6 +574,7 @@ def _arc2_evaluate(model, model_type, data, args, device):
 
 def evaluate(args):
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    eval_total_start = time.perf_counter()
     
     # Load Model
     ckpt_path = os.path.join(args.checkpoint_dir, f"{args.model_type}_best.pt")
@@ -823,6 +832,8 @@ def evaluate(args):
             cfg.ctrl_K_max = float(parts[1])
         if run_args.ctrl_warmup_steps:
             cfg.ctrl_warmup_steps = int(run_args.ctrl_warmup_steps)
+        if hasattr(cfg, "control_scan_block_size") and run_args.pp_control_scan_block_size is not None:
+            cfg.control_scan_block_size = max(4, int(run_args.pp_control_scan_block_size))
 
     # Helper to load correct config
     def get_model(model_type, vocab_size, max_seq_len, n_layers, n_heads, d_model, use_normal_precision, run_args):
@@ -851,6 +862,15 @@ def evaluate(args):
             _apply_pp_overrides(config, run_args)
             _apply_energy_overrides(config, run_args)
             return PPTransformerLM(config)
+        elif model_type == 'precision_semantic':
+            config = PPSemanticConfig(
+                vocab_size=vocab_size, max_seq_len=max_seq_len,
+                n_layers=n_layers, n_heads=n_heads, d_model=d_model,
+            )
+            _apply_pp_overrides(config, run_args)
+            _apply_pp_gate_overrides(config, run_args)
+            _apply_energy_overrides(config, run_args)
+            return PPTransformerLMSemantic(config)
         elif model_type == 'precision_token':
             from src.models.precision_transformer_token_gate import PPTransformerLMTokenGate, PPTokenGateConfig
             config = PPTokenGateConfig(
@@ -959,10 +979,23 @@ def evaluate(args):
                 except Exception as e:
                     print(f"Warning: Could not apply Windows compile fix: {e}")
             if args.model_type in _PRECISION_HYBRID_TYPES:
-                print(
-                    "Skipping full-model torch.compile for hybrid TD variants. "
-                    "Using fused control-scan kernel only to avoid multi-graph recompilation stalls."
-                )
+                if hasattr(model, "base"):
+                    try:
+                        print(
+                            "Compiling hybrid base core with torch.compile(mode='max-autotune-no-cudagraphs'). "
+                            "Skipping wrapper/TD compile to avoid graph-fragment stalls."
+                        )
+                        model.base = torch.compile(model.base, mode="max-autotune-no-cudagraphs")
+                    except Exception as e:
+                        print(
+                            "Warning: hybrid base-core compile failed; falling back to fused control-scan only. "
+                            f"Reason: {e}"
+                        )
+                else:
+                    print(
+                        "Skipping full-model torch.compile for hybrid TD variants. "
+                        "Using fused control-scan kernel only to avoid multi-graph recompilation stalls."
+                    )
             else:
                 print("Compiling model with torch.compile (control scan is compiler-disabled).")
                 model = torch.compile(model)
@@ -1030,11 +1063,18 @@ def evaluate(args):
     if os.path.exists(mask_path):
         mask = np.load(mask_path)
     
+    if args.fast_eval:
+        # Fast mode is for throughput/loss only; disable label/mask-derived diagnostics.
+        labels = None
+        mask = None
+
     # Metrics Storage
     total_loss = 0.0
     steps = 0
-    max_steps = 200 # increased for better stats
-    batch_size = 1 # Use batch size 1 for accurate sequential analysis
+    max_steps = max(1, int(args.max_steps))
+    batch_size = max(1, int(args.eval_batch_size)) if args.fast_eval else 1
+    step_time_total_sec = 0.0
+    step_time_last_sec = float("nan")
     
     # Analysis Storage
     all_nll = []
@@ -1060,6 +1100,7 @@ def evaluate(args):
     all_w_low = []
     all_w_high = []
     all_w_tok = []
+    all_semantic_meaning = []
     
     all_labels = []
     all_mask = []
@@ -1072,30 +1113,61 @@ def evaluate(args):
 
 
     state = None # Initialize state for stateful models
-    graph_logits = _maybe_build_eval_cudagraph(model, args.model_type, device, args.block_size)
+    graph_logits = _maybe_build_eval_cudagraph(
+        model,
+        args.model_type,
+        device,
+        args.block_size,
+        batch_size=batch_size,
+        precision_fast=args.fast_eval,
+    )
     
     # Optional: NLL-based gate for precision
-    use_nll_gate = args.model_type == "precision" and args.pp_delta_e_mode == "nll_diff"
+    use_nll_gate = (not args.fast_eval) and args.model_type == "precision" and args.pp_delta_e_mode == "nll_diff"
 
     if use_nll_gate:
         from src.models.pp_gate_nll import NLLGateConfig, build_nll_gate
         nll_gate_cfg = NLLGateConfig(lam_delta=0.05, k_g=1.0, delta_e_scale=1.0)
 
     for i in range(max_steps):
-        # Sequential chunks
-        start_idx = i * args.block_size
-        if start_idx + args.block_size >= len(data): break
-        ix = torch.tensor([start_idx])
+        step_start_time = time.perf_counter()
+        # Sequential chunks. In fast mode, process several blocks per step.
+        start_idx = i * batch_size * args.block_size
+        if start_idx + ((batch_size + 1) * args.block_size) >= len(data):
+            break
+        starts = list(range(start_idx, start_idx + batch_size * args.block_size, args.block_size))
 
-        x = torch.stack([torch.from_numpy((data[i:i+args.block_size]).astype(np.int64)) for i in ix]).to(device)
-        y = torch.stack([torch.from_numpy((data[i+1:i+1+args.block_size]).astype(np.int64)) for i in ix]).to(device)
+        x = torch.stack(
+            [torch.from_numpy((data[s:s+args.block_size]).astype(np.int64)) for s in starts]
+        ).to(device)
+        y = torch.stack(
+            [torch.from_numpy((data[s+1:s+1+args.block_size]).astype(np.int64)) for s in starts]
+        ).to(device)
         
         aux = {}
         
         # Inference (No Gradients)
         with torch.no_grad():
             if args.model_type in _PRECISION_ALL_TYPES:
-                if use_nll_gate:
+                if args.fast_eval:
+                    if graph_logits is not None and args.model_type != "precision_semantic":
+                        logits = graph_logits(x)
+                        aux = {}
+                    else:
+                        if args.model_type in _PRECISION_HYBRID_TYPES:
+                            logits, _ = model(
+                                x,
+                                return_aux=False,
+                                return_full_states=False,
+                                return_td_loss=False,
+                            )
+                            aux = {}
+                        elif args.model_type == "precision_semantic":
+                            logits, aux = model(x, return_aux=True, return_full_states=False)
+                        else:
+                            logits, _ = model(x, return_aux=False, return_full_states=False)
+                            aux = {}
+                elif use_nll_gate:
                     # First pass: get logits for NLL-based gate
                     out = model(x, return_aux=True, return_full_states=True)
                     if isinstance(out, tuple) and len(out) == 3:
@@ -1151,26 +1223,29 @@ def evaluate(args):
             # Efficient per-token loss
             loss_flat = F.cross_entropy(logits.view(-1, V), y.view(-1), reduction='none') # (B*T)
             loss_t = loss_flat.view(B, T)
+            step_loss = loss_t.mean().item()
             
             # Accumulate
             pos_loss_acc += loss_t.sum(dim=0)
             pos_counts += B
             
-            total_loss += loss_t.mean().item()
+            total_loss += step_loss
             steps += 1
-            
-            if steps % 20 == 0:
-                ttt_info = ""
-                data_label = args.data_file
-                data_dir_label = os.path.basename(os.path.normpath(args.data_dir))
-                print(f"[Eval] {data_label} ({data_dir_label}) | Step {steps}/{max_steps} | Loss: {loss_t.mean().item():.4f} | Avg: {total_loss/steps:.4f}{ttt_info}", file=sys.stderr)
 
             
             # Analysis Collection
             # NLL
             all_nll.append(loss_t.cpu().numpy().flatten())
-            
-            if args.model_type in _PRECISION_ALL_TYPES:
+
+            if args.fast_eval:
+                if args.model_type == "precision_semantic":
+                    sem_score = aux.get("semantic_meaning_score")
+                    if sem_score is not None:
+                        if torch.is_tensor(sem_score):
+                            all_semantic_meaning.append(float(sem_score.detach().mean().item()))
+                        else:
+                            all_semantic_meaning.append(float(sem_score))
+            elif args.model_type in _PRECISION_ALL_TYPES:
                 # Precision Signals
                 z2 = aux.get('layer0_attn_z2', torch.zeros_like(loss_t)).cpu().numpy().flatten()
                 c_val = aux.get('layer0_attn_c', torch.zeros_like(loss_t)).cpu().numpy().flatten()
@@ -1188,6 +1263,12 @@ def evaluate(args):
                 all_P.append(P_val)
                 all_K.append(K_val)
                 all_G.append(G_val)
+                sem_score = aux.get("semantic_meaning_score")
+                if sem_score is not None:
+                    if torch.is_tensor(sem_score):
+                        all_semantic_meaning.append(float(sem_score.detach().mean().item()))
+                    else:
+                        all_semantic_meaning.append(float(sem_score))
                 td_val = aux.get('td')
                 ebs_val = aux.get('td_ebs')
                 mhp_val = aux.get('td_mhp')
@@ -1237,22 +1318,41 @@ def evaluate(args):
                 all_signal_uncertainty.append(ent)
                 all_signal_change.append(ent) # Entropy spikes at change points too
         
-        # Labels/Mask alignment
-        curr_start = ix.item()
-        if labels is not None:
-            batch_labels = labels[curr_start+1 : curr_start+1+args.block_size]
-            all_labels.append(batch_labels)
+        # Labels/Mask alignment (slow-diagnostics path)
+        if batch_size == 1:
+            curr_start = starts[0]
+            if labels is not None:
+                batch_labels = labels[curr_start+1 : curr_start+1+args.block_size]
+                all_labels.append(batch_labels)
+            if mask is not None:
+                batch_mask = mask[curr_start+1 : curr_start+1+args.block_size]
+                all_mask.append(batch_mask)
         
-        if mask is not None:
-            batch_mask = mask[curr_start+1 : curr_start+1+args.block_size]
-            all_mask.append(batch_mask)
-            
+        step_elapsed = time.perf_counter() - step_start_time
+        step_time_total_sec += step_elapsed
+        step_time_last_sec = step_elapsed
+        if steps % 20 == 0:
+            ttt_info = ""
+            data_label = args.data_file
+            data_dir_label = os.path.basename(os.path.normpath(args.data_dir))
+            avg_step_time = step_time_total_sec / max(steps, 1)
+            print(
+                f"[Eval] {data_label} ({data_dir_label}) | Step {steps}/{max_steps} "
+                f"| Loss: {step_loss:.4f} | Avg: {total_loss/steps:.4f} "
+                f"| StepTime: {step_elapsed:.4f}s | AvgStep: {avg_step_time:.4f}s{ttt_info}",
+                file=sys.stderr
+            )
 
-
-
+    executed_steps = steps
     if steps == 0: steps = 1
     avg_loss = total_loss / steps
     perplexity = np.exp(avg_loss)
+    eval_loop_time_sec = step_time_total_sec
+    avg_step_time_sec = (step_time_total_sec / executed_steps) if executed_steps > 0 else float("nan")
+    eval_total_time_sec = time.perf_counter() - eval_total_start
+    eval_tokens_processed = int(executed_steps * batch_size * args.block_size)
+    eval_tokens_per_sec = (eval_tokens_processed / eval_loop_time_sec) if eval_loop_time_sec > 0 else float("nan")
+    eval_steps_per_sec = (executed_steps / eval_loop_time_sec) if eval_loop_time_sec > 0 else float("nan")
     
     # Position-wise analysis
     avg_pos_loss = (pos_loss_acc / max(pos_counts.min().item(), 1)).cpu().numpy()
@@ -1296,6 +1396,7 @@ def evaluate(args):
     full_w_low = np.concatenate(all_w_low) if all_w_low else np.array([])
     full_w_high = np.concatenate(all_w_high) if all_w_high else np.array([])
     full_w_tok = np.concatenate(all_w_tok) if all_w_tok else np.array([])
+    full_semantic_meaning = np.array(all_semantic_meaning, dtype=np.float64) if all_semantic_meaning else np.array([])
     full_labels_all = np.concatenate(all_labels) if all_labels else np.array([])
     
     if len(full_K) > 0:
@@ -1664,6 +1765,17 @@ def evaluate(args):
         "router_w_low_mean": float(full_w_low.mean()) if full_w_low.size > 0 else float("nan"),
         "router_w_high_mean": float(full_w_high.mean()) if full_w_high.size > 0 else float("nan"),
         "router_w_tok_mean": float(full_w_tok.mean()) if full_w_tok.size > 0 else float("nan"),
+        "semantic_meaning_score": float(full_semantic_meaning.mean()) if full_semantic_meaning.size > 0 else float("nan"),
+        "eval_steps": int(executed_steps),
+        "eval_block_size": int(args.block_size),
+        "eval_batch_size": int(batch_size),
+        "eval_tokens_processed": int(eval_tokens_processed),
+        "eval_step_time_last_sec": float(step_time_last_sec),
+        "eval_step_time_mean_sec": float(avg_step_time_sec),
+        "eval_loop_time_sec": float(eval_loop_time_sec),
+        "eval_total_time_sec": float(eval_total_time_sec),
+        "eval_tokens_per_sec": float(eval_tokens_per_sec),
+        "eval_steps_per_sec": float(eval_steps_per_sec),
     }
     if change_stats is not None:
         results["change_stats"] = change_stats
@@ -1711,7 +1823,7 @@ def evaluate(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--normal', action='store_true', help="Run the full 'normal' evaluation suite (Standard vs Precision on Val/Shifted/Random).")
-    parser.add_argument('--model_type', type=str, default=None, choices=['standard', 'standard_plus', 'precision', 'precision_token', 'precision_hybrid', 'precision_hybrid_memory', 'precision_hybrid_multistep'], help="Model type (required unless --normal).")
+    parser.add_argument('--model_type', type=str, default=None, choices=['standard', 'standard_plus', 'precision', 'precision_semantic', 'precision_token', 'precision_hybrid', 'precision_hybrid_memory', 'precision_hybrid_multistep'], help="Model type (required unless --normal).")
     parser.add_argument('--use_normal_precision', action='store_true', help="Use the full precision_transformer.py implementation (not internal).")
     parser.add_argument('--d_model', type=int, default=None)
     parser.add_argument('--checkpoint_dir', type=str, default=str(paths.CHECKPOINT_DIR))
@@ -1736,6 +1848,10 @@ if __name__ == '__main__':
     parser.add_argument('--arc_seed', type=int, default=0, help="Random seed for ARC sampling.")
     parser.add_argument('--arc_eval_from_data', action='store_true', help="Evaluate ARC2 from data file instead of generating new tasks.")
     parser.add_argument('--compile', action='store_true', help="Use torch.compile for model (precision recommended).")
+    parser.add_argument('--fast_eval', action='store_true', help="Speed-focused eval: skip heavy precision aux/full-state diagnostics; report core loss/perplexity quickly.")
+    parser.add_argument('--max_steps', type=int, default=200, help="Number of eval blocks to run (default 200).")
+    parser.add_argument('--eval_batch_size', type=int, default=1, help="Eval batch size used in --fast_eval mode (default 1).")
+    parser.add_argument('--pp_control_scan_block_size', type=int, default=None, help="PP: control-scan fused block size (smaller compiles faster; larger may run faster).")
     parser.add_argument('--pp_opportunity_tuned', action='store_true', help="Use tuned PP thresholds for Opportunity datasets.")
     parser.add_argument('--pp_alpha', type=float, default=None)
     parser.add_argument('--pp_beta', type=float, default=None)
@@ -1938,14 +2054,16 @@ if __name__ == '__main__':
                 if run_args.n_heads is None: run_args.n_heads = 8
                 print("[Shifted] Using --normal model defaults for eval (d_model=256, n_layers=4, n_heads=8).", file=sys.stderr)
     
-    if args.normal:
+    suite_mode = bool(args.normal and args.model_type is None)
+
+    if suite_mode:
         # Suite Mode
         if args.d_model is None: args.d_model = 256
         if args.n_layers is None: args.n_layers = 4
         if args.n_heads is None: args.n_heads = 8
         if args.block_size is None: args.block_size = 128
         
-        models = ['standard', 'precision']
+        models = ['standard', 'precision', 'precision_semantic']
         # (filename, friendly_name, data_dir_override or None)
         if args.dataset in ("opportunity_val", "opportunity_test", "opportunity_shifted_val", "opportunity_shifted_test", "synthetic_shifted_val", "synthetic_shifted_test"):
             datasets = [
@@ -2023,7 +2141,7 @@ if __name__ == '__main__':
     else:
         # Single Mode
         if args.model_type is None:
-            parser.error("--model_type is required unless --normal is specified.")
+            parser.error("--model_type is required unless running --normal suite mode (omit --model_type).")
         
         # Original resolve logic (it was outside evaluate, so we must keep it here for single run)
         if args.dataset:

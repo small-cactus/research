@@ -572,7 +572,14 @@ class PPTransformerLMHybridGate(nn.Module):
         # No gradients needed — G_seq is detached, and the delta/internal-e
         # flow into Pass 2 as *inputs* (detached via _detach_delta).
         with torch.no_grad():
-            logits1, aux1 = self.base(idx, return_aux=True, return_full_states=True)
+            logits1, aux1 = self.base(
+                idx,
+                return_aux=True,
+                return_full_states=False,
+                return_internal_energy=True,
+                return_final_state=self.cfg.td_enabled,
+                need_aux_stats=False,
+            )
             G_seq, nll_delta, _ = self._compute_nll_proxy(logits1, idx)
 
             scale_stats: Dict[str, torch.Tensor] = {}
@@ -584,7 +591,10 @@ class PPTransformerLMHybridGate(nn.Module):
                 logits2, aux2 = self.base(
                     idx,
                     return_aux=True,
-                    return_full_states=True,
+                    return_full_states=False,
+                    return_internal_energy=True,
+                    return_final_state=self.cfg.td_enabled,
+                    need_aux_stats=False,
                     gate_override=G_seq,
                     delta_e_override=None,
                 )

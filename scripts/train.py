@@ -24,13 +24,14 @@ sys.path.insert(0, ROOT)
 from src.models.standard_transformer import StandardTransformer, StandardConfig
 from src.models.standard_transformer_plus import StandardPlusTransformer, StandardPlusConfig
 from src.models.precision_transformer_internal import PPTransformerLM as PPTransformerLM_Internal, PPConfig as PPConfig_Internal
+from src.models.precision_transformer_semantic import PPTransformerLMSemantic, PPSemanticConfig
 from src.models.precision_transformer_token_gate import PPTransformerLMTokenGate, PPTokenGateConfig
 from src.models.precision_transformer_hybrid_gate import PPTransformerLMHybridGate, PPHybridGateConfig
 from src.models.precision_transformer_hybrid_gate_memory import PPTransformerLMHybridGateMemory, PPHybridGateMemoryConfig
 from src.models.precision_transformer_hybrid_gate_multistep import PPTransformerLMHybridGateMultistep, PPHybridGateMultistepConfig
 
 _PRECISION_HYBRID_TYPES = ('precision_hybrid', 'precision_hybrid_memory', 'precision_hybrid_multistep')
-_PRECISION_ALL_TYPES = ('precision', 'precision_token') + _PRECISION_HYBRID_TYPES
+_PRECISION_ALL_TYPES = ('precision', 'precision_semantic', 'precision_token') + _PRECISION_HYBRID_TYPES
 from src.data.generate_data import ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
 from src.utils import paths
 from src.utils.checkpoints import unwrap_model
@@ -1076,6 +1077,8 @@ def train(args):
             cfg.ctrl_K_max = float(parts[1])
         if run_args.ctrl_warmup_steps:
             cfg.ctrl_warmup_steps = int(run_args.ctrl_warmup_steps)
+        if hasattr(cfg, "control_scan_block_size") and run_args.pp_control_scan_block_size is not None:
+            cfg.control_scan_block_size = max(4, int(run_args.pp_control_scan_block_size))
     
     if args.model_type == 'standard':
         config = StandardConfig(
@@ -1100,6 +1103,14 @@ def train(args):
         )
         _apply_energy_overrides(config, args)
         model = PPTransformerLM(config)
+    elif args.model_type == 'precision_semantic':
+        config = PPSemanticConfig(
+            vocab_size=vocab_size, max_seq_len=block_size,
+            n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
+        )
+        _apply_pp_gate_overrides(config, args)
+        _apply_energy_overrides(config, args)
+        model = PPTransformerLMSemantic(config)
     elif args.model_type == 'precision_token':
         config = PPTokenGateConfig(
             vocab_size=vocab_size, max_seq_len=block_size,
@@ -1183,10 +1194,23 @@ def train(args):
                 except Exception as e:
                     print(f"Warning: Could not apply Windows compile fix: {e}")
             if args.model_type in _PRECISION_HYBRID_TYPES:
-                print(
-                    "Skipping full-model torch.compile for hybrid TD variants. "
-                    "Using fused control-scan kernel only to avoid multi-graph recompilation stalls."
-                )
+                if hasattr(model, "base"):
+                    try:
+                        print(
+                            "Compiling hybrid base core with torch.compile(mode='max-autotune-no-cudagraphs'). "
+                            "Skipping wrapper/TD compile to avoid graph-fragment stalls."
+                        )
+                        model.base = torch.compile(model.base, mode="max-autotune-no-cudagraphs")
+                    except Exception as e:
+                        print(
+                            "Warning: hybrid base-core compile failed; falling back to fused control-scan only. "
+                            f"Reason: {e}"
+                        )
+                else:
+                    print(
+                        "Skipping full-model torch.compile for hybrid TD variants. "
+                        "Using fused control-scan kernel only to avoid multi-graph recompilation stalls."
+                    )
             else:
                 print("Compiling model with torch.compile (control scan is compiler-disabled).")
                 model = torch.compile(model)
@@ -1366,13 +1390,10 @@ def train(args):
                 if args.model_type in _PRECISION_ALL_TYPES:
                     with autocast(dtype=torch.bfloat16, enabled=use_bf16):
                         if args.model_type in _PRECISION_HYBRID_TYPES:
-                            
-                            # STABILIZATION: Force consistent kwargs for torch.compile
-                            # Toggling return_aux/full_states triggers recompilation.
-                            # Always return aux (low overhead), never return full states (high overhead/memory).
+                            need_hybrid_aux = td_active or multistep_active
                             fwd_kwargs = dict(
-                                return_aux=True,
-                                return_full_states=False,  # Disable for training speed/stability
+                                return_aux=need_hybrid_aux,
+                                return_full_states=False,
                                 return_td_loss=td_active,
                             )
                             if args.model_type == 'precision_hybrid_multistep':
@@ -1433,12 +1454,13 @@ def train(args):
             if args.model_type in _PRECISION_ALL_TYPES:
                 with autocast(dtype=torch.bfloat16, enabled=use_bf16):
                     if args.model_type in _PRECISION_HYBRID_TYPES:
-                        fwd_kwargs = dict(return_aux=True, return_td_loss=td_active)
+                        need_hybrid_aux = td_active or multistep_active
+                        fwd_kwargs = dict(return_aux=need_hybrid_aux, return_td_loss=td_active)
                         if args.model_type == 'precision_hybrid_multistep':
                             fwd_kwargs['compute_multistep'] = multistep_active
                         logits, aux = model(X, **fwd_kwargs)
                     else:
-                        logits, aux = model(X, return_aux=True)
+                        logits, aux = model(X, return_aux=False)
                     loss = F.cross_entropy(logits.view(-1, logits.size(-1)), Y.view(-1))
                 if td_active and args.model_type in _PRECISION_HYBRID_TYPES:
                     td_loss = aux.get("td_loss")
@@ -1477,16 +1499,21 @@ def train(args):
             if args.model_type in _PRECISION_ALL_TYPES and 'aux' in locals():
                 z2 = aux.get("layer0_attn_z2_mean", torch.tensor(0.0)).item()
                 K = aux.get("layer0_attn_K_mean", torch.tensor(0.0)).item()
+                sem = aux.get("semantic_meaning_score")
+                sem_str = ""
+                if sem is not None:
+                    sem_val = sem.mean().item() if torch.is_tensor(sem) else float(sem)
+                    sem_str = f", sem: {sem_val:.4f}"
                 td_mean = aux.get("td")
                 if td_mean is not None and torch.is_tensor(td_mean):
                     td_val = td_mean.mean().item()
                     td_pred = aux.get("td_loss_pred")
                     if td_pred is not None and torch.is_tensor(td_pred):
-                        metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}, TD: {td_val:.4f}, TDpred: {td_pred.item():.4f}, grad_norm: {norm:.4f}"
+                        metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}{sem_str}, TD: {td_val:.4f}, TDpred: {td_pred.item():.4f}, grad_norm: {norm:.4f}"
                     else:
-                        metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}, TD: {td_val:.4f}, grad_norm: {norm:.4f}"
+                        metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}{sem_str}, TD: {td_val:.4f}, grad_norm: {norm:.4f}"
                 else:
-                    metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}, grad_norm: {norm:.4f}"
+                    metrics_str = f" | z2: {z2:.4f}, K: {K:.4f}{sem_str}, grad_norm: {norm:.4f}"
             else:
                 metrics_str = f" | grad_norm: {norm:.4f}"
                 
@@ -1495,7 +1522,7 @@ def train(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--normal', action='store_true', help="Use run_experiment --normal training defaults.")
-    parser.add_argument('--model_type', type=str, required=True, choices=['standard', 'standard_plus', 'precision', 'precision_token', 'precision_hybrid', 'precision_hybrid_memory', 'precision_hybrid_multistep'])
+    parser.add_argument('--model_type', type=str, required=True, choices=['standard', 'standard_plus', 'precision', 'precision_semantic', 'precision_token', 'precision_hybrid', 'precision_hybrid_memory', 'precision_hybrid_multistep'])
     parser.add_argument('--data_dir', type=str, default=str(paths.DATA_DIR))
     parser.add_argument('--dataset', type=str, choices=['normal', 'shifted', 'noise', 'recursive', 'associative', 'arc2', 'maestro', 'wikitext2', 'wikitext2_sp', 'shiftmix', 'opportunity', 'regime_hsmm'], help="Dataset shorthand (sets data_dir).")
     parser.add_argument('--checkpoint_dir', type=str, default=str(paths.CHECKPOINT_DIR))
@@ -1541,6 +1568,7 @@ if __name__ == '__main__':
     parser.add_argument('--surprise_calib_max_tokens', type=int, default=2048, help="Max tokens for calibration loss (subsample if larger).")
     parser.add_argument('--bf16', action='store_true', help="Use BF16 mixed precision on CUDA.")
     parser.add_argument('--compile', action='store_true', help="Use torch.compile for model (precision recommended).")
+    parser.add_argument('--pp_control_scan_block_size', type=int, default=None, help="PP: control-scan fused block size (smaller compiles faster; larger may run faster).")
     parser.add_argument('--pp_nll_lam', type=float, default=None, help="Token-gate EMA rate for precision_token/precision_hybrid.")
     parser.add_argument('--pp_nll_k_g', type=float, default=None, help="Token-gate slope for precision_token/precision_hybrid.")
     parser.add_argument('--pp_nll_delta_e_scale', type=float, default=None, help="Token-gate delta-e scale for precision_token/precision_hybrid.")

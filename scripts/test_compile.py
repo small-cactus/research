@@ -58,13 +58,17 @@ cfg = PPHybridGateMemoryConfig(
 )
 model = PPTransformerLMHybridGateMemory(cfg).cuda()
 # For hybrid TD models, full-model compile creates many graph fragments and
-# very long compile times; production train/eval compile only the fused scan.
+# very long compile times; production train/eval compile only the base core.
 full_model_compile = os.environ.get("PP_FULL_MODEL_COMPILE", "0") == "1"
 if full_model_compile:
     print("Compiling full model...")
     model = torch.compile(model)
 else:
-    print("Skipping full-model compile for hybrid TD benchmark (using fused scan compile only).")
+    try:
+        print("Compiling hybrid base core (mode='max-autotune-no-cudagraphs').")
+        model.base = torch.compile(model.base, mode="max-autotune-no-cudagraphs")
+    except Exception as e:
+        print(f"Warning: base-core compile failed, using fused scan compile only: {e}")
 
 # Run forward pass (lazy compilation happens here)
 t0 = time.time()

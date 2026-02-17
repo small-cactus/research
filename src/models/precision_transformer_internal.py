@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from typing import Tuple, Dict, Optional
 
 import math
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -151,7 +152,7 @@ def _causal_ema_scan(x: torch.Tensor, lam: float, x0: Optional[torch.Tensor] = N
         y[:, t_step:, :] = y[:, t_step:, :] + cur_alpha * y[:, :-t_step, :]
         cur_alpha = cur_alpha * cur_alpha
         t_step *= 2
-        
+
     if x0 is not None:
         t_idx = torch.arange(1, T + 1, device=x.device, dtype=x.dtype).view(1, T, 1)
         decay = torch.pow(alpha, t_idx)
@@ -257,8 +258,160 @@ def _control_scan_block(
     return K_blk, z2_blk, c_blk, Rm_blk, Rp_blk, P_blk, M_blk, V_blk, E_blk, logR, P, M, V, E
 
 
-# Compile the block function once.
-_compiled_control_scan_block = torch.compile(_control_scan_block, fullgraph=True)
+def _control_scan_block_konly(
+    e_blk: torch.Tensor,
+    phi_blk: torch.Tensor,
+    G_blk: torch.Tensor,
+    logR: torch.Tensor,
+    P: torch.Tensor,
+    M: torch.Tensor,
+    V: torch.Tensor,
+    E: torch.Tensor,
+    lam_E: float,
+    lam_M: float,
+    lam_V: float,
+    eta_R: float,
+    alpha: float,
+    beta: float,
+    gamma: float,
+    v0: float,
+    Q0: float,
+    Q1: float,
+    min_var: float,
+    max_log_var: float,
+):
+    """
+    Fixed-size block scan that only emits K(t).
+    This is used on the train fast-path when full control traces are not needed.
+    """
+    B, S, _ = e_blk.shape
+    K_blk = torch.empty_like(e_blk)
+
+    for t in range(S):
+        R_minus = torch.exp(logR)
+        R_minus = torch.clamp(R_minus, min=min_var)
+
+        e_t = e_blk[:, t:t+1, :]
+        phi_t = phi_blk[:, t:t+1, :]
+        G_t = G_blk[:, t:t+1, :]
+
+        z2 = e_t / R_minus
+        E = (1.0 - lam_E) * E + lam_E * phi_t
+        M = (1.0 - lam_M) * M + lam_M * z2
+        diff = z2 - 1.0
+        V = (1.0 - lam_V) * V + lam_V * (diff * diff)
+        V = torch.clamp(V, min=0.0)
+
+        c = _sigmoid(alpha * (M - beta) + gamma * (V - v0))
+        Q = Q0 + Q1 * c
+        P_prior = P + Q
+        denom = P_prior + R_minus
+        K = P_prior / torch.clamp(denom, min=min_var)
+
+        update = E * G_t * diff
+        logR = torch.clamp(logR + eta_R * update, -max_log_var, max_log_var)
+        P = torch.clamp((1.0 - K) * P_prior, min=min_var)
+
+        K_blk[:, t:t+1, :] = K
+
+    return K_blk, logR, P, M, V, E
+
+
+def _control_scan_block_konly_stats(
+    e_blk: torch.Tensor,
+    phi_blk: torch.Tensor,
+    G_blk: torch.Tensor,
+    logR: torch.Tensor,
+    P: torch.Tensor,
+    M: torch.Tensor,
+    V: torch.Tensor,
+    E: torch.Tensor,
+    lam_E: float,
+    lam_M: float,
+    lam_V: float,
+    eta_R: float,
+    alpha: float,
+    beta: float,
+    gamma: float,
+    v0: float,
+    Q0: float,
+    Q1: float,
+    min_var: float,
+    max_log_var: float,
+):
+    """
+    Fixed-size block scan for train/eval fast-path:
+    emits K(t) and running sums for scalar diagnostics, without full traces.
+    """
+    B, S, _ = e_blk.shape
+    K_blk = torch.empty_like(e_blk)
+    sum_z2 = torch.zeros_like(logR)
+    sum_c = torch.zeros_like(logR)
+    sum_Rm = torch.zeros_like(logR)
+    sum_Rp = torch.zeros_like(logR)
+    sum_P = torch.zeros_like(logR)
+    sum_M = torch.zeros_like(logR)
+    sum_V = torch.zeros_like(logR)
+    sum_E = torch.zeros_like(logR)
+
+    for t in range(S):
+        R_minus = torch.exp(logR)
+        R_minus = torch.clamp(R_minus, min=min_var)
+
+        e_t = e_blk[:, t:t+1, :]
+        phi_t = phi_blk[:, t:t+1, :]
+        G_t = G_blk[:, t:t+1, :]
+
+        z2 = e_t / R_minus
+        E = (1.0 - lam_E) * E + lam_E * phi_t
+        M = (1.0 - lam_M) * M + lam_M * z2
+        diff = z2 - 1.0
+        V = (1.0 - lam_V) * V + lam_V * (diff * diff)
+        V = torch.clamp(V, min=0.0)
+
+        c = _sigmoid(alpha * (M - beta) + gamma * (V - v0))
+        Q = Q0 + Q1 * c
+        P_prior = P + Q
+        denom = P_prior + R_minus
+        K = P_prior / torch.clamp(denom, min=min_var)
+
+        update = E * G_t * diff
+        logR = torch.clamp(logR + eta_R * update, -max_log_var, max_log_var)
+        R_plus = torch.exp(logR)
+        P = torch.clamp((1.0 - K) * P_prior, min=min_var)
+
+        K_blk[:, t:t+1, :] = K
+        sum_z2 = sum_z2 + z2
+        sum_c = sum_c + c
+        sum_Rm = sum_Rm + R_minus
+        sum_Rp = sum_Rp + R_plus
+        sum_P = sum_P + P
+        sum_M = sum_M + M
+        sum_V = sum_V + V
+        sum_E = sum_E + E
+
+    return K_blk, sum_z2, sum_c, sum_Rm, sum_Rp, sum_P, sum_M, sum_V, sum_E, logR, P, M, V, E
+
+
+def _try_compile_control_scan(fn, *, fullgraph: bool = True):
+    if not hasattr(torch, "compile"):
+        return fn
+    try:
+        return torch.compile(fn, fullgraph=fullgraph)
+    except Exception:
+        return fn
+
+
+# Compile scan block kernels once.
+# Full-trace kernel is opt-in because its backward graph can become very large.
+_compile_trace_scan = os.environ.get("PP_COMPILE_CONTROL_SCAN_TRACES", "0") == "1"
+if _compile_trace_scan:
+    _compiled_control_scan_block = _try_compile_control_scan(_control_scan_block, fullgraph=True)
+else:
+    _compiled_control_scan_block = _control_scan_block
+_compiled_control_scan_block_konly = _try_compile_control_scan(_control_scan_block_konly, fullgraph=True)
+# Keep stats kernel eager by default: compiling it can create very large backward kernels.
+_compiled_control_scan_block_konly_stats = _control_scan_block_konly_stats
 
 
 def _control_scan_chunked(
@@ -282,14 +435,27 @@ def _control_scan_chunked(
     Q1: float,
     min_var: float,
     max_log_var: float,
-    S: int = 64
-) -> Tuple[torch.Tensor, ...]:
+    S: int = 64,
+    return_traces: bool = True,
+    return_stats: bool = False,
+) -> Tuple[
+    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[Dict[str, torch.Tensor]],
+]:
     """
     Chunked scan wrapper.
     Iterates over T in blocks of size S, calling the compiled block function.
     """
-    B, T, _ = e_seq.shape
-    
+    _, T, _ = e_seq.shape
+
     # Initialize states
     logR = _clamp_log(init_R, -max_log_var, max_log_var)
     P = torch.clamp(init_P, min=min_var)
@@ -297,73 +463,165 @@ def _control_scan_chunked(
     V = torch.clamp(init_V, min=0.0)
     E = torch.clamp(init_E, min=0.0)
 
-    # Pre-allocate output tensors
-    K_seq = torch.empty_like(e_seq)
-    z2_seq = torch.empty_like(e_seq)
-    c_seq = torch.empty_like(e_seq)
-    Rm_seq = torch.empty_like(e_seq)
-    Rp_seq = torch.empty_like(e_seq)
-    P_seq = torch.empty_like(e_seq)
-    M_seq = torch.empty_like(e_seq)
-    V_seq = torch.empty_like(e_seq)
-    E_seq = torch.empty_like(e_seq)
+    # Collect chunk outputs and concatenate once to avoid many slice-write ops.
+    K_blocks = []
+    z2_blocks = [] if return_traces else None
+    c_blocks = [] if return_traces else None
+    Rm_blocks = [] if return_traces else None
+    Rp_blocks = [] if return_traces else None
+    P_blocks = [] if return_traces else None
+    M_blocks = [] if return_traces else None
+    V_blocks = [] if return_traces else None
+    E_blocks = [] if return_traces else None
+    if return_stats:
+        sum_z2 = torch.zeros_like(logR)
+        sum_c = torch.zeros_like(logR)
+        sum_Rm = torch.zeros_like(logR)
+        sum_Rp = torch.zeros_like(logR)
+        sum_P = torch.zeros_like(logR)
+        sum_M = torch.zeros_like(logR)
+        sum_V = torch.zeros_like(logR)
+        sum_E = torch.zeros_like(logR)
+    else:
+        sum_z2 = None
+        sum_c = None
+        sum_Rm = None
+        sum_Rp = None
+        sum_P = None
+        sum_M = None
+        sum_V = None
+        sum_E = None
 
-    # Pad if T is not divisible by S
-    pad_len = (S - (T % S)) % S
-    if pad_len > 0:
-        # Simple zero padding (or repeat last? zero is reasonably safe for e/phi/G inputs)
-        # Actually for e/phi/G, we want neutral values. 
-        # But since we discard the output, it doesn't matter for the *result*, 
-        # only that the state update might be affected if we carry it over?
-        # NO, we shouldn't update state on padding!
-        # Alternative: Just run the last partial block in eager mode or padded.
-        # Padding inputs with 0 might affect state (E decays, etc).
-        # Better strategy: Run main chunks, then finish with eager for the remainder.
-        pass
-    
-    # Simple chunking loop
     n_chunks = T // S
     remainder = T % S
-    
+
     for i in range(n_chunks):
         start = i * S
         end = start + S
-        
-        (
-            K_blk, z2_blk, c_blk, Rm_blk, Rp_blk, P_blk, M_blk, V_blk, E_blk,
-            logR, P, M, V, E
-        ) = _compiled_control_scan_block(
-            e_seq[:, start:end, :],
-            phi_seq[:, start:end, :],
-            G_seq[:, start:end, :],
-            logR, P, M, V, E,
-            lam_E, lam_M, lam_V, eta_R, alpha, beta, gamma,
-            v0, Q0, Q1, min_var, max_log_var
-        )
-        
-        K_seq[:, start:end, :] = K_blk
-        z2_seq[:, start:end, :] = z2_blk
-        c_seq[:, start:end, :] = c_blk
-        Rm_seq[:, start:end, :] = Rm_blk
-        Rp_seq[:, start:end, :] = Rp_blk
-        P_seq[:, start:end, :] = P_blk
-        M_seq[:, start:end, :] = M_blk
-        V_seq[:, start:end, :] = V_blk
-        E_seq[:, start:end, :] = E_blk
+
+        if return_traces:
+            (
+                K_blk,
+                z2_blk,
+                c_blk,
+                Rm_blk,
+                Rp_blk,
+                P_blk,
+                M_blk,
+                V_blk,
+                E_blk,
+                logR,
+                P,
+                M,
+                V,
+                E,
+            ) = _compiled_control_scan_block(
+                e_seq[:, start:end, :],
+                phi_seq[:, start:end, :],
+                G_seq[:, start:end, :],
+                logR,
+                P,
+                M,
+                V,
+                E,
+                lam_E,
+                lam_M,
+                lam_V,
+                eta_R,
+                alpha,
+                beta,
+                gamma,
+                v0,
+                Q0,
+                Q1,
+                min_var,
+                max_log_var,
+            )
+            K_blocks.append(K_blk)
+            z2_blocks.append(z2_blk)
+            c_blocks.append(c_blk)
+            Rm_blocks.append(Rm_blk)
+            Rp_blocks.append(Rp_blk)
+            P_blocks.append(P_blk)
+            M_blocks.append(M_blk)
+            V_blocks.append(V_blk)
+            E_blocks.append(E_blk)
+        elif return_stats:
+            (
+                K_blk,
+                s_z2,
+                s_c,
+                s_Rm,
+                s_Rp,
+                s_P,
+                s_M,
+                s_V,
+                s_E,
+                logR,
+                P,
+                M,
+                V,
+                E,
+            ) = _compiled_control_scan_block_konly_stats(
+                e_seq[:, start:end, :],
+                phi_seq[:, start:end, :],
+                G_seq[:, start:end, :],
+                logR,
+                P,
+                M,
+                V,
+                E,
+                lam_E,
+                lam_M,
+                lam_V,
+                eta_R,
+                alpha,
+                beta,
+                gamma,
+                v0,
+                Q0,
+                Q1,
+                min_var,
+                max_log_var,
+            )
+            K_blocks.append(K_blk)
+            sum_z2 = sum_z2 + s_z2
+            sum_c = sum_c + s_c
+            sum_Rm = sum_Rm + s_Rm
+            sum_Rp = sum_Rp + s_Rp
+            sum_P = sum_P + s_P
+            sum_M = sum_M + s_M
+            sum_V = sum_V + s_V
+            sum_E = sum_E + s_E
+        else:
+            K_blk, logR, P, M, V, E = _compiled_control_scan_block_konly(
+                e_seq[:, start:end, :],
+                phi_seq[:, start:end, :],
+                G_seq[:, start:end, :],
+                logR,
+                P,
+                M,
+                V,
+                E,
+                lam_E,
+                lam_M,
+                lam_V,
+                eta_R,
+                alpha,
+                beta,
+                gamma,
+                v0,
+                Q0,
+                Q1,
+                min_var,
+                max_log_var,
+            )
+            K_blocks.append(K_blk)
 
     if remainder > 0:
-        # Run remaining steps eagerly (no need to compile for variable/small size)
         start = n_chunks * S
-        
-        # ... logic for remainder ... 
-        # Re-using the logic from _control_scan eager implementation for single steps?
-        # Or just manual loop here.
-        # Eager loop is fine for <64 steps.
+
         for t in range(remainder):
-             # (Copy-paste logic from block scan, effectively)
-             # To avoid code duplication, we could call an uncompiled block of size remainder 
-             # but block func assumes fixed size loops typically for optimal compile.
-             
             R_minus = torch.exp(logR)
             R_minus = torch.clamp(R_minus, min=min_var)
 
@@ -388,21 +646,82 @@ def _control_scan_chunked(
 
             update = E * G_t * diff
             logR = torch.clamp(logR + eta_R * update, -max_log_var, max_log_var)
-            R_plus = torch.exp(logR)
-
             P = torch.clamp((1.0 - K) * P_prior, min=min_var)
 
-            K_seq[:, start+t:start+t+1, :] = K
-            z2_seq[:, start+t:start+t+1, :] = z2
-            c_seq[:, start+t:start+t+1, :] = c
-            Rm_seq[:, start+t:start+t+1, :] = R_minus
-            Rp_seq[:, start+t:start+t+1, :] = R_plus
-            P_seq[:, start+t:start+t+1, :] = P
-            M_seq[:, start+t:start+t+1, :] = M
-            V_seq[:, start+t:start+t+1, :] = V
-            E_seq[:, start+t:start+t+1, :] = E
+            K_blocks.append(K)
+            if return_traces:
+                R_plus = torch.exp(logR)
+                z2_blocks.append(z2)
+                c_blocks.append(c)
+                Rm_blocks.append(R_minus)
+                Rp_blocks.append(R_plus)
+                P_blocks.append(P)
+                M_blocks.append(M)
+                V_blocks.append(V)
+                E_blocks.append(E)
+            elif return_stats:
+                R_plus = torch.exp(logR)
+                sum_z2 = sum_z2 + z2
+                sum_c = sum_c + c
+                sum_Rm = sum_Rm + R_minus
+                sum_Rp = sum_Rp + R_plus
+                sum_P = sum_P + P
+                sum_M = sum_M + M
+                sum_V = sum_V + V
+                sum_E = sum_E + E
 
-    return K_seq, z2_seq, c_seq, Rm_seq, Rp_seq, P_seq, M_seq, V_seq, E_seq
+    if not K_blocks:
+        K_seq = e_seq[:, :0, :]
+    elif len(K_blocks) == 1:
+        K_seq = K_blocks[0]
+    else:
+        K_seq = torch.cat(K_blocks, dim=1)
+
+    if return_traces:
+        if len(z2_blocks) == 1:
+            z2_seq = z2_blocks[0]
+            c_seq = c_blocks[0]
+            Rm_seq = Rm_blocks[0]
+            Rp_seq = Rp_blocks[0]
+            P_seq = P_blocks[0]
+            M_seq = M_blocks[0]
+            V_seq = V_blocks[0]
+            E_seq = E_blocks[0]
+        else:
+            z2_seq = torch.cat(z2_blocks, dim=1)
+            c_seq = torch.cat(c_blocks, dim=1)
+            Rm_seq = torch.cat(Rm_blocks, dim=1)
+            Rp_seq = torch.cat(Rp_blocks, dim=1)
+            P_seq = torch.cat(P_blocks, dim=1)
+            M_seq = torch.cat(M_blocks, dim=1)
+            V_seq = torch.cat(V_blocks, dim=1)
+            E_seq = torch.cat(E_blocks, dim=1)
+    else:
+        z2_seq = None
+        c_seq = None
+        Rm_seq = None
+        Rp_seq = None
+        P_seq = None
+        M_seq = None
+        V_seq = None
+        E_seq = None
+
+    if return_stats:
+        denom = float(max(T, 1))
+        stats = {
+            "z2_mean": sum_z2 / denom,
+            "c_mean": sum_c / denom,
+            "R_minus_mean": sum_Rm / denom,
+            "R_plus_mean": sum_Rp / denom,
+            "P_mean": sum_P / denom,
+            "M_mean": sum_M / denom,
+            "V_mean": sum_V / denom,
+            "E_mean": sum_E / denom,
+        }
+    else:
+        stats = None
+
+    return K_seq, z2_seq, c_seq, Rm_seq, Rp_seq, P_seq, M_seq, V_seq, E_seq, stats
 
 
 @_disable_compile
@@ -428,7 +747,20 @@ def _control_scan(
     min_var: float,
     max_log_var: float,
     S: int = 16,
-) -> Tuple[torch.Tensor, ...]:
+    return_traces: bool = True,
+    return_stats: bool = False,
+) -> Tuple[
+    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[Dict[str, torch.Tensor]],
+]:
     # Use chunked scan with configurable block size.
     return _control_scan_chunked(
         e_seq, phi_seq, G_seq,
@@ -436,6 +768,8 @@ def _control_scan(
         lam_E, lam_M, lam_V, eta_R, alpha, beta, gamma,
         v0, Q0, Q1, min_var, max_log_var,
         S=max(4, int(S)),
+        return_traces=return_traces,
+        return_stats=return_stats,
     )
 
 
@@ -519,7 +853,9 @@ class PPBlock(nn.Module):
         G_seq: torch.Tensor,    # [B,T,1]
         init_states: Dict[str, torch.Tensor],  # keys: R,P,M,V,E each [B,1,1]
         delta_e_seq: Optional[torch.Tensor] = None,  # [B,T,1]
-        return_full_states: bool = False  # OPTIMIZATION: Conditional return
+        return_full_states: bool = False,
+        return_internal_energy: bool = False,
+        need_aux_stats: bool = True,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
         eps = u - u_hat
         e_int = (eps * eps).mean(dim=-1, keepdim=True)            # [B,T,1]
@@ -606,8 +942,10 @@ class PPBlock(nn.Module):
         else:
             e_g, phi_g, G_g = e, phi, G_seq
 
-        # Call the new chunked scan
-        K_seq, z2_seq, c_seq, Rm_seq, Rp_seq, P_seq, M_seq, V_seq, E_seq = _control_scan(
+        # Use full traces only when explicitly requested; scalar aux stats use scan-side accumulators.
+        need_scan_traces = bool(return_full_states)
+        need_scan_stats = bool(need_aux_stats and not return_full_states)
+        K_seq, z2_seq, c_seq, Rm_seq, Rp_seq, P_seq, M_seq, V_seq, E_seq, scan_stats = _control_scan(
             e_seq=e_g,
             phi_seq=phi_g,
             G_seq=G_g,
@@ -629,6 +967,8 @@ class PPBlock(nn.Module):
             min_var=self.cfg.min_var,
             max_log_var=self.cfg.max_log_var,
             S=self.cfg.control_scan_block_size,
+            return_traces=need_scan_traces,
+            return_stats=need_scan_stats,
         )
 
         K_apply = K_seq.detach() if self.cfg.detach_gates else K_seq
@@ -658,31 +998,68 @@ class PPBlock(nn.Module):
             u_fused = u_hat + K_apply * (u - u_hat)
         s_new = s + u_fused
 
-        aux = {
-            "e_mean": e.mean().detach(),
-            "e_int_mean": e_int.mean().detach(),
-            "phi_mean": phi.mean().detach(),
-            "z2_mean": z2_seq.mean().detach(),
-            "K_mean": K_seq.mean().detach(),
-            "c_mean": c_seq.mean().detach(),
-            "R_minus_mean": Rm_seq.mean().detach(),
-            "R_plus_mean": Rp_seq.mean().detach(),
-            "P_mean": P_seq.mean().detach(),
-            "M_mean": M_seq.mean().detach(),
-            "V_mean": V_seq.mean().detach(),
-            "E_mean": E_seq.mean().detach(),
-        }
-        if hyb_int_scale_mean is not None:
-            aux["hybrid_internal_scale_mean"] = hyb_int_scale_mean
-        if hyb_token_scale_mean is not None:
-            aux["hybrid_token_scale_mean"] = hyb_token_scale_mean
+        if need_aux_stats:
+            if scan_stats is not None:
+                aux = {
+                    "e_mean": e.mean().detach(),
+                    "e_int_mean": e_int.mean().detach(),
+                    "phi_mean": phi.mean().detach(),
+                    "z2_mean": scan_stats["z2_mean"].mean().detach(),
+                    "K_mean": K_seq.mean().detach(),
+                    "c_mean": scan_stats["c_mean"].mean().detach(),
+                    "R_minus_mean": scan_stats["R_minus_mean"].mean().detach(),
+                    "R_plus_mean": scan_stats["R_plus_mean"].mean().detach(),
+                    "P_mean": scan_stats["P_mean"].mean().detach(),
+                    "M_mean": scan_stats["M_mean"].mean().detach(),
+                    "V_mean": scan_stats["V_mean"].mean().detach(),
+                    "E_mean": scan_stats["E_mean"].mean().detach(),
+                }
+            else:
+                assert z2_seq is not None
+                assert c_seq is not None
+                assert Rm_seq is not None
+                assert Rp_seq is not None
+                assert P_seq is not None
+                assert M_seq is not None
+                assert V_seq is not None
+                assert E_seq is not None
+                aux = {
+                    "e_mean": e.mean().detach(),
+                    "e_int_mean": e_int.mean().detach(),
+                    "phi_mean": phi.mean().detach(),
+                    "z2_mean": z2_seq.mean().detach(),
+                    "K_mean": K_seq.mean().detach(),
+                    "c_mean": c_seq.mean().detach(),
+                    "R_minus_mean": Rm_seq.mean().detach(),
+                    "R_plus_mean": Rp_seq.mean().detach(),
+                    "P_mean": P_seq.mean().detach(),
+                    "M_mean": M_seq.mean().detach(),
+                    "V_mean": V_seq.mean().detach(),
+                    "E_mean": E_seq.mean().detach(),
+                }
+            if hyb_int_scale_mean is not None:
+                aux["hybrid_internal_scale_mean"] = hyb_int_scale_mean
+            if hyb_token_scale_mean is not None:
+                aux["hybrid_token_scale_mean"] = hyb_token_scale_mean
+        else:
+            aux = {}
 
-        # OPTIMIZATION: Only build full dict if requested
         aux_full = {}
-        if return_full_states:
+        if return_internal_energy or return_full_states:
             aux_full = {
                 "e": e.detach(),
                 "e_int": e_int.detach(),
+            }
+        if return_full_states:
+            assert z2_seq is not None
+            assert c_seq is not None
+            assert Rm_seq is not None
+            assert Rp_seq is not None
+            assert P_seq is not None
+            assert M_seq is not None
+            assert V_seq is not None
+            assert E_seq is not None
+            aux_full.update({
                 "phi": phi.detach(),
                 "z2": z2_seq.detach(),
                 "K": K_seq.detach(),
@@ -693,7 +1070,7 @@ class PPBlock(nn.Module):
                 "M": M_seq.detach(),
                 "V": V_seq.detach(),
                 "E": E_seq.detach(),
-            }
+            })
 
         return s_new, aux, aux_full
 
@@ -704,7 +1081,9 @@ class PPBlock(nn.Module):
         delta_e_seq: Optional[torch.Tensor] = None,
         delta_e_attn: Optional[torch.Tensor] = None,
         delta_e_mlp: Optional[torch.Tensor] = None,
-        return_full_states: bool = False
+        return_full_states: bool = False,
+        return_internal_energy: bool = False,
+        need_aux_stats: bool = True,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         B, T, _ = s.shape
         device = s.device
@@ -726,9 +1105,19 @@ class PPBlock(nn.Module):
         }
 
         attn_delta = delta_e_attn if delta_e_attn is not None else delta_e_seq
-        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_attn, delta_e_seq=attn_delta, return_full_states=return_full_states)
+        s, aux, aux_full = self._gated_fuse(
+            s,
+            u,
+            u_hat,
+            G_seq,
+            init_attn,
+            delta_e_seq=attn_delta,
+            return_full_states=return_full_states,
+            return_internal_energy=return_internal_energy,
+            need_aux_stats=need_aux_stats,
+        )
         aux_all.update({f"attn_{k}": v for k, v in aux.items()})
-        if return_full_states:
+        if return_full_states or return_internal_energy:
             for k, v in aux_full.items():
                 aux_all[f"attn_{k}"] = v
         
@@ -746,9 +1135,19 @@ class PPBlock(nn.Module):
         }
 
         mlp_delta = delta_e_mlp if delta_e_mlp is not None else delta_e_seq
-        s, aux, aux_full = self._gated_fuse(s, u, u_hat, G_seq, init_mlp, delta_e_seq=mlp_delta, return_full_states=return_full_states)
+        s, aux, aux_full = self._gated_fuse(
+            s,
+            u,
+            u_hat,
+            G_seq,
+            init_mlp,
+            delta_e_seq=mlp_delta,
+            return_full_states=return_full_states,
+            return_internal_energy=return_internal_energy,
+            need_aux_stats=need_aux_stats,
+        )
         aux_all.update({f"mlp_{k}": v for k, v in aux.items()})
-        if return_full_states:
+        if return_full_states or return_internal_energy:
             for k, v in aux_full.items():
                 aux_all[f"mlp_{k}"] = v
 
@@ -815,11 +1214,9 @@ class PPTransformerLM(nn.Module):
         logp_next = logp[:, :-1, :].gather(dim=-1, index=tgt.unsqueeze(-1)).squeeze(-1)  # [B,T-1]
         delta = -logp_next.unsqueeze(-1)                   # [B,T-1,1]
 
-        delta_seq = torch.zeros((B, T, 1), device=s.device, dtype=s.dtype)
-        # Fix label leakage: shift delta so at step t we see surprise of x_t (computed from t-1)
-        # delta was [surprise(x_1), ..., surprise(x_T)]
-        # We assign it to [1, ..., T]
-        delta_seq[:, 1:, :] = delta
+        # Fix label leakage: shift delta so at step t we see surprise of x_t (computed from t-1).
+        # Equivalent to zeros(...); delta_seq[:,1:,:] = delta, but avoids in-place slice writes.
+        delta_seq = F.pad(delta, (0, 0, 1, 0))
 
         bar = _causal_ema_scan(delta_seq, self.cfg.lam_delta)
         g = delta_seq - bar
@@ -850,6 +1247,9 @@ class PPTransformerLM(nn.Module):
         idx: torch.Tensor,
         return_aux: bool = False,
         return_full_states: bool = False,
+        return_internal_energy: bool = False,
+        return_final_state: bool = False,
+        need_aux_stats: Optional[bool] = None,
         gate_override: Optional[torch.Tensor] = None,
         delta_e_override: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
@@ -866,8 +1266,8 @@ class PPTransformerLM(nn.Module):
         s = self.drop(s)
 
         aux_out: Dict[str, torch.Tensor] = {}
+        collect_aux_stats = return_aux if need_aux_stats is None else bool(need_aux_stats)
 
-        state_out = []
         for li, blk in enumerate(self.blocks):
             # Anchored gate computed from current state (multi-timescale, low-latency channel)
             layer_gate = gate_override[li] if isinstance(gate_override, (list, tuple)) else gate_override
@@ -903,9 +1303,11 @@ class PPTransformerLM(nn.Module):
                 delta_e_attn=delta_attn,
                 delta_e_mlp=delta_mlp,
                 return_full_states=return_full_states,
+                return_internal_energy=return_internal_energy,
+                need_aux_stats=collect_aux_stats,
             )
 
-            if return_aux:
+            if return_aux and collect_aux_stats:
                 aux_out[f"layer{li}_delta_mean"] = delta_seq.mean().detach()
                 aux_out[f"layer{li}_attn_z2_mean"] = aux["attn_z2_mean"]
                 aux_out[f"layer{li}_attn_K_mean"] = aux["attn_K_mean"]
@@ -928,8 +1330,13 @@ class PPTransformerLM(nn.Module):
                     if k.startswith("attn_") or k.startswith("mlp_"):
                         if isinstance(v, torch.Tensor) and v.dim() == 3:
                             aux_out[f"layer{li}_{k}"] = v.detach()
+            elif return_internal_energy and return_aux:
+                for k in ("attn_e", "attn_e_int", "mlp_e", "mlp_e_int"):
+                    v = aux.get(k)
+                    if isinstance(v, torch.Tensor) and v.dim() == 3:
+                        aux_out[f"layer{li}_{k}"] = v.detach()
 
-        if return_full_states:
+        if return_full_states or return_final_state:
             aux_out["final_state"] = s.detach()
 
         s = self.ln_f(s)

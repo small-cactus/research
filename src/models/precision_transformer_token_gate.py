@@ -14,6 +14,8 @@ from src.models.precision_transformer_internal import PPTransformerLM as BasePPT
 class PPTokenGateConfig(PPConfig):
     # Gate driven by token-level surprise (NLL)
     nll_lam: float = 0.05
+    nll_k_g: float = 1.0
+    nll_delta_e_scale: float = 1.0
 # Helper to disable compilation for recurrent loops (forces graph break)
 def _disable_compile(fn):
     if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
