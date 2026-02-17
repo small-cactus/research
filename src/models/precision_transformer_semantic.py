@@ -7,6 +7,7 @@ import os
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from src.models.precision_transformer_internal import PPConfig
 from src.models.precision_transformer_internal import PPTransformerLM as BasePPTransformerLM
@@ -14,48 +15,59 @@ from src.models.precision_transformer_internal import PPTransformerLM as BasePPT
 
 @dataclass
 class PPSemanticConfig(PPConfig):
-    # Reuse existing CLI-tunable gate scalars.
+    # Score shaping.
     nll_lam: float = 0.05
     nll_k_g: float = 2.0
     nll_delta_e_scale: float = 1.0
-
-    # Winning semantic signal settings (ground-truth-selected pca_subspace).
     semantic_eps: float = 1e-8
+
+    # Local basis (per-layer) settings.
     semantic_basis_path: str = "outputs/semantic_basis_winner.npy"
     semantic_basis_rank: int = 8
+    semantic_cov_ema: float = 0.05
+    semantic_basis_update_interval: int = 16
+
+    # Control settings.
+    semantic_component_only: bool = True
+    semantic_k_alpha: float = 0.20  # eta in K <- K0 - eta * slope
+    semantic_rest_enable: bool = False
+    semantic_rest_k_alpha: float = 0.10
+    semantic_rest_band: float = 0.10
     semantic_use_lagged_centering: bool = True
     semantic_use_zscore: bool = True
 
+    # Objective-aligned slope probe (finite-difference dL/dK).
+    semantic_probe_enable: bool = True
+    semantic_probe_interval: int = 1
+    semantic_probe_layers: str = "3"
+    semantic_probe_delta: float = 0.10
+    semantic_probe_leverage_q: float = 0.70
+    semantic_slope_tau: float = 0.02
+    semantic_slope_step_clip: float = 0.25
+    semantic_objective_mode: str = "nll"  # nll | pseudo
+    semantic_probe_kl_lam: float = 0.25
 
-def _causal_ema_scan(x: torch.Tensor, lam: float, x0: Optional[torch.Tensor] = None) -> torch.Tensor:
-    """
-    Parallel causal EMA scan over sequence length.
-    y[t] = (1-lam)*y[t-1] + lam*x[t]
-    """
+
+def _causal_ema_scan(x: torch.Tensor, lam: float) -> torch.Tensor:
     _, T, _ = x.shape
     alpha = 1.0 - lam
     y = lam * x
-
     cur_alpha = alpha
     t_step = 1
     while t_step < T:
         y[:, t_step:, :] = y[:, t_step:, :] + cur_alpha * y[:, :-t_step, :]
         cur_alpha = cur_alpha * cur_alpha
         t_step *= 2
-
-    if x0 is not None:
-        t_idx = torch.arange(1, T + 1, device=x.device, dtype=x.dtype).view(1, T, 1)
-        decay = torch.pow(alpha, t_idx)
-        y = y + decay * x0
     return y
 
 
 class PPTransformerLMSemantic(nn.Module):
     """
-    Two-pass semantic controller using tested PCA-subspace score:
-    score_l(t) = || U_l(t) B ||_2
-    where U_l(t) is layer-l residual write and B is an offline-selected
-    low-rank semantic basis (from benchmark).
+    Objective-aligned semantic controller:
+    - Local per-layer bases from this model's own innovation statistics.
+    - Score built from innovation d=(u-u_hat), not fused residual writes.
+    - Optional sign probe uses entropy+KL surrogate to decide direction.
+    - Control acts only on projected semantic component in fusion.
     """
 
     def __init__(self, cfg: PPSemanticConfig):
@@ -63,13 +75,24 @@ class PPTransformerLMSemantic(nn.Module):
         self.cfg = cfg
         self.base = BasePPTransformerLM(cfg)
         self.base.cfg.use_delta_e = True
-        self.register_buffer("semantic_basis", self._load_or_build_basis(cfg), persistent=False)
 
-    def _load_or_build_basis(self, cfg: PPSemanticConfig) -> torch.Tensor:
-        d = int(cfg.d_model)
-        r = max(1, int(cfg.semantic_basis_rank))
+        L = int(cfg.n_layers)
+        D = int(cfg.d_model)
+        R = max(1, int(cfg.semantic_basis_rank))
+
+        init_basis = self._load_or_build_shared_basis(cfg, D, R)  # [D,R]
+        init_basis = init_basis.float()
+        init_basis = torch.linalg.qr(init_basis, mode="reduced")[0][:, :R]
+        basis_stack = init_basis.unsqueeze(0).repeat(L, 1, 1).contiguous()  # [L,D,R]
+        cov_stack = torch.eye(D, dtype=torch.float32).unsqueeze(0).repeat(L, 1, 1) * 1e-4  # [L,D,D]
+
+        self.register_buffer("semantic_basis_stack", basis_stack, persistent=False)
+        self.register_buffer("semantic_cov_stack", cov_stack, persistent=False)
+        self.register_buffer("semantic_step", torch.zeros((), dtype=torch.long), persistent=False)
+        self.register_buffer("semantic_forward_step", torch.zeros((), dtype=torch.long), persistent=False)
+
+    def _load_or_build_shared_basis(self, cfg: PPSemanticConfig, d: int, r: int) -> torch.Tensor:
         basis = None
-
         p = cfg.semantic_basis_path
         if p and os.path.exists(p):
             try:
@@ -81,126 +104,352 @@ class PPTransformerLMSemantic(nn.Module):
             except Exception:
                 basis = None
 
-        if basis is None:
-            # Deterministic fallback: top-r right singular vectors of token embedding.
-            with torch.no_grad():
-                w = self.base.tok_emb.weight.detach().float()  # [V,D]
-                _, _, vh = torch.linalg.svd(w, full_matrices=False)
-                basis = vh[: min(r, vh.shape[0]), :].T.contiguous()
-
-        # Orthonormalize columns.
-        q, _ = torch.linalg.qr(basis, mode="reduced")
-        if q.shape[1] > r:
-            q = q[:, :r]
-        return q
-
-    def _collect_updates(
-        self,
-        idx: torch.Tensor,
-    ) -> List[torch.Tensor]:
-        blocks = self.base.blocks
-        n_layers = len(blocks)
-        pre_inputs: List[Optional[torch.Tensor]] = [None] * n_layers
-        updates: List[Optional[torch.Tensor]] = [None] * n_layers
-
-        handles = []
-        for li, blk in enumerate(blocks):
-            def _mk_pre(i):
-                def _pre_hook(module, inputs):
-                    pre_inputs[i] = inputs[0].detach()
-                    return None
-                return _pre_hook
-
-            def _mk_post(i):
-                def _post_hook(module, inputs, output):
-                    x_in = pre_inputs[i]
-                    if x_in is None:
-                        return None
-                    x_out = output[0] if isinstance(output, tuple) else output
-                    x_out = x_out.detach()
-                    updates[i] = x_out - x_in
-                    return None
-                return _post_hook
-
-            handles.append(blk.register_forward_pre_hook(_mk_pre(li)))
-            handles.append(blk.register_forward_hook(_mk_post(li)))
-
-        try:
-            with torch.no_grad():
-                _ = self.base(idx, return_aux=False, return_full_states=False)
-        finally:
-            for h in handles:
-                h.remove()
-
-        out: List[torch.Tensor] = []
-        for u in updates:
-            if u is None:
-                B, T = idx.shape
-                out.append(torch.zeros((B, T, self.cfg.d_model), device=idx.device, dtype=self.base.tok_emb.weight.dtype))
+        with torch.no_grad():
+            w = self.base.tok_emb.weight.detach().float()  # [V,D]
+            _, _, vh = torch.linalg.svd(w, full_matrices=False)
+            svd_basis = vh[: min(max(r, 1), vh.shape[0]), :].T.contiguous()  # [D,<=r]
+            if basis is None:
+                basis = svd_basis
             else:
-                out.append(u)
+                basis = basis.float()
+                if basis.dim() == 1:
+                    basis = basis[:, None]
+                if basis.shape[1] < r:
+                    merged = torch.cat([basis, svd_basis], dim=1)
+                    basis = torch.linalg.qr(merged, mode="reduced")[0][:, :r]
+                else:
+                    basis = basis[:, :r]
+        return basis
+
+    def _parse_probe_layers(self) -> List[int]:
+        s = str(self.cfg.semantic_probe_layers).strip()
+        if not s:
+            return []
+        out: List[int] = []
+        for tok in s.split(","):
+            tok = tok.strip()
+            if tok == "":
+                continue
+            try:
+                out.append(int(tok))
+            except Exception:
+                continue
+        L = int(self.cfg.n_layers)
+        return [i for i in out if 0 <= i < L]
+
+    def _get_layer_basis_list(self, device: torch.device, dtype: torch.dtype) -> List[torch.Tensor]:
+        out: List[torch.Tensor] = []
+        for li in range(self.semantic_basis_stack.shape[0]):
+            # geqrf/qr is not implemented for bf16 on CUDA, so orthonormalize in fp32.
+            b = self.semantic_basis_stack[li].to(device=device, dtype=torch.float32)
+            b = torch.linalg.qr(b, mode="reduced")[0]
+            if dtype != torch.float32:
+                b = b.to(dtype=dtype)
+            out.append(b)
         return out
 
-    def _build_semantic_controls(
-        self,
-        updates: List[torch.Tensor],
-    ) -> Tuple[List[torch.Tensor], List[torch.Tensor], Dict[str, torch.Tensor]]:
+    def _extract_first_pass(
+        self, idx: torch.Tensor
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], List[torch.Tensor], List[Dict[str, torch.Tensor]]]:
+        logits0, aux0 = self.base(
+            idx,
+            return_aux=True,
+            return_full_states=False,
+            return_innovation=True,
+        )
+        L = int(self.cfg.n_layers)
+        innovations: List[torch.Tensor] = []
+        k_base: List[Dict[str, torch.Tensor]] = []
+        for li in range(L):
+            d_attn = aux0.get(f"layer{li}_attn_d")
+            d_mlp = aux0.get(f"layer{li}_mlp_d")
+            k_attn = aux0.get(f"layer{li}_attn_K")
+            k_mlp = aux0.get(f"layer{li}_mlp_K")
+            if d_attn is None or d_mlp is None or k_attn is None or k_mlp is None:
+                raise RuntimeError("first-pass innovation/K traces missing; ensure return_innovation is enabled")
+            innovations.append(0.5 * (d_attn + d_mlp))
+            k_base.append({"attn": k_attn, "mlp": k_mlp})
+        return logits0, aux0, innovations, k_base
+
+    def _update_local_bases(self, innovations: List[torch.Tensor]) -> None:
+        # Keep dynamic basis updates out of torch.compile graphs.
+        try:
+            if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+                return
+        except Exception:
+            try:
+                if torch._dynamo.is_compiling():
+                    return
+            except Exception:
+                pass
+
+        beta = float(self.cfg.semantic_cov_ema)
+        interval = max(1, int(self.cfg.semantic_basis_update_interval))
+        self.semantic_step = self.semantic_step + 1
+        do_update = bool(int(self.semantic_step.item()) % interval == 0)
+
+        with torch.no_grad():
+            for li, d_seq in enumerate(innovations):
+                x = d_seq[:, -1, :].detach().float()  # [B,D]
+                x = x - x.mean(dim=0, keepdim=True)
+                cov_batch = (x.transpose(0, 1) @ x) / max(float(x.shape[0]), 1.0)  # [D,D]
+                cov_old = self.semantic_cov_stack[li]
+                self.semantic_cov_stack[li] = (1.0 - beta) * cov_old + beta * cov_batch
+
+                if do_update:
+                    evals, evecs = torch.linalg.eigh(self.semantic_cov_stack[li])
+                    r = self.semantic_basis_stack.shape[-1]
+                    idx = torch.argsort(evals, descending=True)[:r]
+                    b = evecs[:, idx]
+                    b = torch.linalg.qr(b, mode="reduced")[0][:, :r]
+                    self.semantic_basis_stack[li].copy_(b)
+
+    def _driver_from_innovation(self, d_seq: torch.Tensor, basis: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         eps = float(self.cfg.semantic_eps)
-        gates: List[torch.Tensor] = []
-        deltas: List[torch.Tensor] = []
-
-        all_scores = []
-        all_centered = []
-        all_normed = []
-        all_active = []
-
-        for u in updates:
-            Bmat = self.semantic_basis.to(device=u.device, dtype=u.dtype)  # [D,r]
-            # score = ||u B||_2, shape [B,T,1]
-            z = torch.matmul(u, Bmat)
-            score = torch.sqrt(torch.clamp((z * z).sum(dim=-1, keepdim=True), min=eps))
-            bar = _causal_ema_scan(score, self.cfg.nll_lam)  # includes current step
-            if self.cfg.semantic_use_lagged_centering:
-                # Control at t should compare to baseline up to t-1.
-                bar_prev = torch.cat([bar[:, :1, :], bar[:, :-1, :]], dim=1)
-                centered = score - bar_prev
-            else:
-                centered = score - bar
-
-            if self.cfg.semantic_use_zscore:
-                var = _causal_ema_scan(centered * centered, self.cfg.nll_lam)
-                normed = centered / torch.sqrt(torch.clamp(var, min=eps))
-            else:
-                normed = centered
-
-            gate = torch.sigmoid(float(self.cfg.nll_k_g) * normed).detach()
-            delta = torch.relu(normed) * float(self.cfg.nll_delta_e_scale)
-            delta = delta.detach()
-
-            gates.append(gate)
-            deltas.append(delta)
-            all_scores.append(score)
-            all_centered.append(centered)
-            all_normed.append(normed)
-            all_active.append((delta > 0).float())
-
-        score_cat = torch.cat(all_scores, dim=1)
-        centered_cat = torch.cat(all_centered, dim=1)
-        normed_cat = torch.cat(all_normed, dim=1)
-        active_cat = torch.cat(all_active, dim=1)
-
+        z = torch.matmul(d_seq, basis)  # [B,T,r]
+        score = torch.sqrt(torch.clamp((z * z).sum(dim=-1, keepdim=True), min=eps))  # [B,T,1]
+        bar = _causal_ema_scan(score, float(self.cfg.nll_lam))
+        if self.cfg.semantic_use_lagged_centering:
+            bar_prev = torch.cat([bar[:, :1, :], bar[:, :-1, :]], dim=1)
+            centered = score - bar_prev
+        else:
+            centered = score - bar
+        if self.cfg.semantic_use_zscore:
+            var = _causal_ema_scan(centered * centered, float(self.cfg.nll_lam))
+            normed = centered / torch.sqrt(torch.clamp(var, min=eps))
+        else:
+            normed = centered
+        # Bounded magnitude to avoid exploding K updates.
+        h = torch.tanh(normed)
         stats = {
-            "semantic_signal_mean": score_cat.mean().detach(),
-            "semantic_signal_std": score_cat.std(unbiased=False).detach(),
-            "semantic_centered_mean": centered_cat.mean().detach(),
-            "semantic_centered_std": centered_cat.std(unbiased=False).detach(),
-            "semantic_normed_mean": normed_cat.mean().detach(),
-            "semantic_normed_std": normed_cat.std(unbiased=False).detach(),
-            "semantic_active_frac": active_cat.mean().detach(),
-            # Ground-truth-selected control uses normalized surprise over semantic score.
-            "semantic_meaning_score": torch.relu(normed_cat).mean().detach(),
+            "score_mean": score.mean().detach(),
+            "score_std": score.std(unbiased=False).detach(),
+            "centered_mean": centered.mean().detach(),
+            "centered_std": centered.std(unbiased=False).detach(),
+            "normed_mean": normed.mean().detach(),
+            "normed_std": normed.std(unbiased=False).detach(),
+            "h_mean": h.mean().detach(),
+            "h_std": h.std(unbiased=False).detach(),
         }
-        return gates, deltas, stats
+        return h, stats
+
+    def _objective_per_sample(self, logits: torch.Tensor, logits0: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        mode = str(self.cfg.semantic_objective_mode).strip().lower()
+        if mode == "nll" and logits.shape[1] > 1 and idx.shape[1] > 1:
+            # Teacher-forced objective.
+            logp = F.log_softmax(logits[:, :-1, :], dim=-1)  # [B,T-1,V]
+            tgt = idx[:, 1:].unsqueeze(-1)  # [B,T-1,1]
+            nll = -logp.gather(dim=-1, index=tgt).squeeze(-1)  # [B,T-1]
+            return nll.mean(dim=-1)  # [B]
+
+        # Inference-safe pseudo objective:
+        # L = -log pK(y*) + lambda * KL(pK || p0), y*=argmax(p0).
+        lam = float(self.cfg.semantic_probe_kl_lam)
+        logp = F.log_softmax(logits[:, -1, :], dim=-1)
+        p = torch.exp(logp)
+        logp0 = F.log_softmax(logits0[:, -1, :], dim=-1).detach()
+        y_star = torch.argmax(logp0, dim=-1, keepdim=True)
+        nll_star = -logp.gather(dim=-1, index=y_star).squeeze(-1)  # [B]
+        KL = (p * (logp - logp0)).sum(dim=-1)  # [B]
+        return nll_star + lam * KL
+
+    def _build_k_overrides(
+        self,
+        idx: torch.Tensor,
+        logits0: torch.Tensor,
+        innovations: List[torch.Tensor],
+        k_base: List[Dict[str, torch.Tensor]],
+    ) -> Tuple[List[Dict[str, torch.Tensor]], List[Dict[str, torch.Tensor]], List[torch.Tensor], Dict[str, torch.Tensor]]:
+        device = idx.device
+        dtype = logits0.dtype
+        L = int(self.cfg.n_layers)
+        eta_sem = float(self.cfg.semantic_k_alpha)
+        eta_rest = float(self.cfg.semantic_rest_k_alpha)
+        probe_delta = float(self.cfg.semantic_probe_delta)
+        lev_q = float(self.cfg.semantic_probe_leverage_q)
+        slope_tau = float(self.cfg.semantic_slope_tau)
+        step_clip = float(self.cfg.semantic_slope_step_clip)
+        rest_band = max(0.0, float(self.cfg.semantic_rest_band))
+        rest_enable = bool(self.cfg.semantic_rest_enable and self.cfg.semantic_component_only)
+        probe_layers = set(self._parse_probe_layers())
+        do_probe = bool(self.cfg.semantic_probe_enable and len(probe_layers) > 0)
+
+        basis_list = self._get_layer_basis_list(device=device, dtype=dtype)
+        k_target_sem: List[Dict[str, torch.Tensor]] = []
+        k_target_rest: List[Dict[str, torch.Tensor]] = []
+        stats: Dict[str, torch.Tensor] = {}
+
+        # Precompute per-layer magnitude driver.
+        h_layers: List[torch.Tensor] = []
+        sem_ratio_means: List[torch.Tensor] = []
+        for li in range(L):
+            h, st = self._driver_from_innovation(innovations[li], basis_list[li])
+            h_layers.append(h)
+            d_seq = innovations[li]
+            b = basis_list[li]
+            z = torch.matmul(d_seq, b)
+            d_sem = torch.matmul(z, b.transpose(0, 1))
+            d_norm = torch.linalg.vector_norm(d_seq, dim=-1)
+            d_sem_norm = torch.linalg.vector_norm(d_sem, dim=-1)
+            ratio = d_sem_norm / (d_norm + 1e-9)
+            sem_ratio_means.append(ratio.mean().detach())
+            stats[f"semantic_layer{li}_score_mean"] = st["score_mean"]
+            stats[f"semantic_layer{li}_score_std"] = st["score_std"]
+            stats[f"semantic_layer{li}_normed_mean"] = st["normed_mean"]
+            stats[f"semantic_layer{li}_normed_std"] = st["normed_std"]
+            stats[f"semantic_layer{li}_sem_ratio_mean"] = ratio.mean().detach()
+            stats[f"semantic_layer{li}_sem_ratio_median"] = ratio.median().detach()
+
+        # Optional objective-aligned slope probe per selected layer.
+        step_layers_sem: List[torch.Tensor] = []
+        step_layers_rest: List[torch.Tensor] = []
+        active_rates: List[torch.Tensor] = []
+        for li in range(L):
+            B, _, _ = h_layers[li].shape
+            step_sem = torch.zeros((B, 1, 1), device=device, dtype=dtype)
+            step_rest = torch.zeros((B, 1, 1), device=device, dtype=dtype)
+            lev_mask = torch.ones((B, 1, 1), device=device, dtype=dtype)
+            if do_probe and li in probe_layers:
+                h = h_layers[li]  # [B,T,1], used for leverage only
+                lev = h.abs().mean(dim=1, keepdim=True)  # [B,1,1]
+                q = min(1.0, max(0.0, float(lev_q)))
+                lev_thr = torch.quantile(lev.view(-1), q)
+                lev_mask = (lev >= lev_thr).to(dtype=dtype)  # [B,1,1]
+
+                kp = [{"attn": None, "mlp": None} for _ in range(L)]
+                km = [{"attn": None, "mlp": None} for _ in range(L)]
+                kp[li]["attn"] = torch.clamp(k_base[li]["attn"] + probe_delta * lev_mask, 0.0, 1.0)
+                kp[li]["mlp"] = torch.clamp(k_base[li]["mlp"] + probe_delta * lev_mask, 0.0, 1.0)
+                km[li]["attn"] = torch.clamp(k_base[li]["attn"] - probe_delta * lev_mask, 0.0, 1.0)
+                km[li]["mlp"] = torch.clamp(k_base[li]["mlp"] - probe_delta * lev_mask, 0.0, 1.0)
+
+                with torch.no_grad():
+                    lp, _ = self.base(
+                        idx,
+                        return_aux=False,
+                        return_full_states=False,
+                        k_override=kp,
+                        k_base_override=k_base,
+                        basis_override=basis_list,
+                        component_only=bool(self.cfg.semantic_component_only),
+                    )
+                    lm, _ = self.base(
+                        idx,
+                        return_aux=False,
+                        return_full_states=False,
+                        k_override=km,
+                        k_base_override=k_base,
+                        basis_override=basis_list,
+                        component_only=bool(self.cfg.semantic_component_only),
+                    )
+                Lp = self._objective_per_sample(lp, logits0, idx)
+                Lm = self._objective_per_sample(lm, logits0, idx)
+                dL_fd = (Lp - Lm)
+                slope = ((Lp - Lm) / (2.0 * probe_delta)).unsqueeze(-1).unsqueeze(-1)  # [B,1,1]
+                trust = (slope.abs() >= slope_tau).to(dtype=dtype)
+                step_sem = (-eta_sem * slope) * trust * lev_mask
+                if step_clip > 0:
+                    step_sem = torch.clamp(step_sem, -step_clip, step_clip)
+
+                if rest_enable:
+                    kp_rest = [{"attn": None, "mlp": None} for _ in range(L)]
+                    km_rest = [{"attn": None, "mlp": None} for _ in range(L)]
+                    kb_p = [{"attn": None, "mlp": None} for _ in range(L)]
+                    kb_m = [{"attn": None, "mlp": None} for _ in range(L)]
+                    kp_rest[li]["attn"] = k_base[li]["attn"]
+                    kp_rest[li]["mlp"] = k_base[li]["mlp"]
+                    km_rest[li]["attn"] = k_base[li]["attn"]
+                    km_rest[li]["mlp"] = k_base[li]["mlp"]
+                    kb_p[li]["attn"] = torch.clamp(k_base[li]["attn"] + probe_delta * lev_mask, 0.0, 1.0)
+                    kb_p[li]["mlp"] = torch.clamp(k_base[li]["mlp"] + probe_delta * lev_mask, 0.0, 1.0)
+                    kb_m[li]["attn"] = torch.clamp(k_base[li]["attn"] - probe_delta * lev_mask, 0.0, 1.0)
+                    kb_m[li]["mlp"] = torch.clamp(k_base[li]["mlp"] - probe_delta * lev_mask, 0.0, 1.0)
+                    with torch.no_grad():
+                        lp_r, _ = self.base(
+                            idx,
+                            return_aux=False,
+                            return_full_states=False,
+                            k_override=kp_rest,
+                            k_base_override=kb_p,
+                            basis_override=basis_list,
+                            component_only=bool(self.cfg.semantic_component_only),
+                        )
+                        lm_r, _ = self.base(
+                            idx,
+                            return_aux=False,
+                            return_full_states=False,
+                            k_override=km_rest,
+                            k_base_override=kb_m,
+                            basis_override=basis_list,
+                            component_only=bool(self.cfg.semantic_component_only),
+                        )
+                    Lp_r = self._objective_per_sample(lp_r, logits0, idx)
+                    Lm_r = self._objective_per_sample(lm_r, logits0, idx)
+                    slope_rest = ((Lp_r - Lm_r) / (2.0 * probe_delta)).unsqueeze(-1).unsqueeze(-1)
+                    trust_rest = (slope_rest.abs() >= slope_tau).to(dtype=dtype)
+                    step_rest = (-eta_rest * slope_rest) * trust_rest * lev_mask
+                    if rest_band > 0:
+                        step_rest = torch.clamp(step_rest, -rest_band, rest_band)
+                    stats[f"semantic_probe_layer{li}_rest_slope_mean"] = slope_rest.mean().detach()
+                    stats[f"semantic_probe_layer{li}_rest_slope_abs_mean"] = slope_rest.abs().mean().detach()
+                    stats[f"semantic_probe_layer{li}_rest_slope_sq_mean"] = (slope_rest * slope_rest).mean().detach()
+                    stats[f"semantic_probe_layer{li}_rest_trust_frac"] = trust_rest.mean().detach()
+                    stats[f"semantic_probe_layer{li}_rest_lp"] = Lp_r.mean().detach()
+                    stats[f"semantic_probe_layer{li}_rest_lm"] = Lm_r.mean().detach()
+                    stats[f"semantic_probe_layer{li}_rest_fd_abs_mean"] = (Lp_r - Lm_r).abs().mean().detach()
+
+                stats[f"semantic_probe_layer{li}_lp"] = Lp.mean().detach()
+                stats[f"semantic_probe_layer{li}_lm"] = Lm.mean().detach()
+                stats[f"semantic_probe_layer{li}_slope_mean"] = slope.mean().detach()
+                stats[f"semantic_probe_layer{li}_slope_abs_mean"] = slope.abs().mean().detach()
+                stats[f"semantic_probe_layer{li}_slope_sq_mean"] = (slope * slope).mean().detach()
+                stats[f"semantic_probe_layer{li}_fd_abs_mean"] = dL_fd.abs().mean().detach()
+                stats[f"semantic_probe_layer{li}_trust_frac"] = trust.mean().detach()
+                stats[f"semantic_probe_layer{li}_lev_frac"] = lev_mask.mean().detach()
+                stats[f"semantic_probe_layer{li}_active_frac"] = (trust * lev_mask).mean().detach()
+                lp_shift = (lp - logits0).abs().mean(dim=(1, 2))
+                lm_shift = (lm - logits0).abs().mean(dim=(1, 2))
+                stats[f"semantic_probe_layer{li}_logit_shift_mean"] = (0.5 * (lp_shift + lm_shift)).mean().detach()
+            step_layers_sem.append(step_sem)
+            step_layers_rest.append(step_rest)
+            active_rates.append(((step_sem.abs() > 0).to(dtype=dtype)).mean().detach())
+
+        # Build final target K around baseline K0.
+        for li in range(L):
+            step_sem = step_layers_sem[li]
+            step_rest = step_layers_rest[li]
+            base_attn = k_base[li]["attn"]
+            base_mlp = k_base[li]["mlp"]
+            k_attn_sem = torch.clamp(base_attn + step_sem, 0.0, 1.0)
+            k_mlp_sem = torch.clamp(base_mlp + step_sem, 0.0, 1.0)
+            k_target_sem.append({"attn": k_attn_sem.detach(), "mlp": k_mlp_sem.detach()})
+
+            if rest_enable:
+                lo_attn = torch.clamp(base_attn - rest_band, 0.0, 1.0)
+                hi_attn = torch.clamp(base_attn + rest_band, 0.0, 1.0)
+                lo_mlp = torch.clamp(base_mlp - rest_band, 0.0, 1.0)
+                hi_mlp = torch.clamp(base_mlp + rest_band, 0.0, 1.0)
+                k_attn_rest = torch.clamp(base_attn + step_rest, min=lo_attn, max=hi_attn)
+                k_mlp_rest = torch.clamp(base_mlp + step_rest, min=lo_mlp, max=hi_mlp)
+            else:
+                k_attn_rest = base_attn
+                k_mlp_rest = base_mlp
+            k_target_rest.append({"attn": k_attn_rest.detach(), "mlp": k_mlp_rest.detach()})
+
+            dk_sem = 0.5 * ((k_attn_sem - base_attn).abs() + (k_mlp_sem - base_mlp).abs())
+            dk_rest = 0.5 * ((k_attn_rest - base_attn).abs() + (k_mlp_rest - base_mlp).abs())
+            stats[f"semantic_layer{li}_k_sem_delta_abs_mean"] = dk_sem.mean().detach()
+            stats[f"semantic_layer{li}_k_sem_delta_abs_max"] = dk_sem.max().detach()
+            stats[f"semantic_layer{li}_k_rest_delta_abs_mean"] = dk_rest.mean().detach()
+            stats[f"semantic_layer{li}_k_rest_delta_abs_max"] = dk_rest.max().detach()
+
+        all_h = torch.cat(h_layers, dim=1)
+        stats["semantic_meaning_score"] = torch.relu(all_h).mean().detach()
+        stats["semantic_driver_mean"] = all_h.mean().detach()
+        stats["semantic_driver_std"] = all_h.std(unbiased=False).detach()
+        stats["semantic_sem_ratio_global_mean"] = torch.stack(sem_ratio_means).mean().detach()
+        stats["semantic_active_frac_global_mean"] = torch.stack(active_rates).mean().detach()
+        return k_target_sem, k_target_rest, basis_list, stats
 
     def forward(
         self,
@@ -211,35 +460,66 @@ class PPTransformerLMSemantic(nn.Module):
         delta_e_override: Optional[torch.Tensor] = None,
         **_: Dict,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        need_auto = isinstance(gate_override, type(None)) or isinstance(delta_e_override, type(None))
-        semantic_stats: Dict[str, torch.Tensor] = {}
+        # Backward-compatible pass-through if caller explicitly sets legacy overrides.
+        if gate_override is not None or delta_e_override is not None:
+            return self.base(
+                idx,
+                return_aux=return_aux,
+                return_full_states=return_full_states,
+                gate_override=gate_override,
+                delta_e_override=delta_e_override,
+            )
 
-        if need_auto:
-            with torch.no_grad():
-                updates = self._collect_updates(idx)
-                auto_gate, auto_delta_e, semantic_stats = self._build_semantic_controls(updates)
-            gate = auto_gate if gate_override is None else gate_override
-            delta_e = auto_delta_e if delta_e_override is None else delta_e_override
-        else:
-            gate = gate_override
-            delta_e = delta_e_override
+        probe_layers = self._parse_probe_layers()
+        if (not bool(self.cfg.semantic_probe_enable)) or (len(probe_layers) == 0):
+            logits, aux = self.base(
+                idx,
+                return_aux=return_aux,
+                return_full_states=return_full_states,
+            )
+            if return_aux:
+                aux = dict(aux)
+                aux["semantic_probe_disabled"] = torch.tensor(1.0, device=idx.device)
+            return logits, aux
+
+        interval = max(1, int(getattr(self.cfg, "semantic_probe_interval", 1)))
+        if interval > 1:
+            self.semantic_forward_step = self.semantic_forward_step + 1
+            if int(self.semantic_forward_step.item()) % interval != 0:
+                logits, aux = self.base(
+                    idx,
+                    return_aux=return_aux,
+                    return_full_states=return_full_states,
+                )
+                if return_aux:
+                    aux = dict(aux)
+                    aux["semantic_probe_skipped"] = torch.tensor(1.0, device=idx.device)
+                return logits, aux
+
+        with torch.no_grad():
+            logits0, _aux0, innovations, k_base = self._extract_first_pass(idx)
+            self._update_local_bases(innovations)
+            k_target, k_rest_target, basis_list, semantic_stats = self._build_k_overrides(idx, logits0, innovations, k_base)
 
         logits, aux = self.base(
             idx,
             return_aux=return_aux,
             return_full_states=return_full_states,
-            gate_override=gate,
-            delta_e_override=delta_e,
+            k_override=k_target,
+            k_base_override=k_rest_target,
+            basis_override=basis_list,
+            component_only=bool(self.cfg.semantic_component_only),
         )
 
-        if return_aux and semantic_stats:
+        if return_aux:
             aux = dict(aux)
+            semantic_stats["semantic_logit_shift_mean"] = (logits - logits0).abs().mean().detach()
+            semantic_stats["semantic_logit_shift_last_mean"] = (logits[:, -1, :] - logits0[:, -1, :]).abs().mean().detach()
             aux.update(semantic_stats)
             if return_full_states:
-                if isinstance(gate, list):
-                    for li, g in enumerate(gate):
-                        aux[f"semantic_gate_layer{li}"] = g.detach()
-                if isinstance(delta_e, list):
-                    for li, de in enumerate(delta_e):
-                        aux[f"semantic_delta_e_layer{li}"] = de.detach()
+                for li, kv in enumerate(k_target):
+                    aux[f"semantic_k_attn_layer{li}"] = kv["attn"].detach()
+                    aux[f"semantic_k_mlp_layer{li}"] = kv["mlp"].detach()
+                    aux[f"semantic_k_rest_attn_layer{li}"] = k_rest_target[li]["attn"].detach()
+                    aux[f"semantic_k_rest_mlp_layer{li}"] = k_rest_target[li]["mlp"].detach()
         return logits, aux

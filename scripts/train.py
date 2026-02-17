@@ -34,7 +34,7 @@ _PRECISION_HYBRID_TYPES = ('precision_hybrid', 'precision_hybrid_memory', 'preci
 _PRECISION_ALL_TYPES = ('precision', 'precision_semantic', 'precision_token') + _PRECISION_HYBRID_TYPES
 from src.data.generate_data import ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
 from src.utils import paths
-from src.utils.checkpoints import unwrap_model
+from src.utils.checkpoints import unwrap_model, normalize_state_dict
 
 def _arc2_special_tokens(vocab_size):
     names = ["TASK_START", "TASK_END", "TRAIN", "TEST", "PAIR", "INPUT", "OUTPUT"]
@@ -1079,6 +1079,44 @@ def train(args):
             cfg.ctrl_warmup_steps = int(run_args.ctrl_warmup_steps)
         if hasattr(cfg, "control_scan_block_size") and run_args.pp_control_scan_block_size is not None:
             cfg.control_scan_block_size = max(4, int(run_args.pp_control_scan_block_size))
+
+    def _apply_semantic_overrides(cfg, run_args):
+        if not hasattr(cfg, "semantic_probe_enable"):
+            return
+        if run_args.sem_basis_rank is not None:
+            cfg.semantic_basis_rank = int(run_args.sem_basis_rank)
+        if run_args.sem_k_alpha is not None:
+            cfg.semantic_k_alpha = float(run_args.sem_k_alpha)
+        if run_args.sem_probe_layers is not None:
+            cfg.semantic_probe_layers = str(run_args.sem_probe_layers)
+        if run_args.sem_probe_delta is not None:
+            cfg.semantic_probe_delta = float(run_args.sem_probe_delta)
+        if run_args.sem_probe_interval is not None:
+            cfg.semantic_probe_interval = max(1, int(run_args.sem_probe_interval))
+        if run_args.sem_probe_leverage_q is not None:
+            cfg.semantic_probe_leverage_q = float(run_args.sem_probe_leverage_q)
+        if run_args.sem_slope_tau is not None:
+            cfg.semantic_slope_tau = float(run_args.sem_slope_tau)
+        if run_args.sem_slope_step_clip is not None:
+            cfg.semantic_slope_step_clip = float(run_args.sem_slope_step_clip)
+        if run_args.sem_objective_mode is not None:
+            cfg.semantic_objective_mode = str(run_args.sem_objective_mode)
+        if run_args.sem_probe_kl_lam is not None:
+            cfg.semantic_probe_kl_lam = float(run_args.sem_probe_kl_lam)
+        if run_args.sem_probe_disable:
+            cfg.semantic_probe_enable = False
+        if run_args.sem_component_only:
+            cfg.semantic_component_only = True
+        if run_args.sem_component_all:
+            cfg.semantic_component_only = False
+        if run_args.sem_rest_enable:
+            cfg.semantic_rest_enable = True
+        if run_args.sem_rest_disable:
+            cfg.semantic_rest_enable = False
+        if run_args.sem_rest_k_alpha is not None:
+            cfg.semantic_rest_k_alpha = float(run_args.sem_rest_k_alpha)
+        if run_args.sem_rest_band is not None:
+            cfg.semantic_rest_band = float(run_args.sem_rest_band)
     
     if args.model_type == 'standard':
         config = StandardConfig(
@@ -1109,6 +1147,7 @@ def train(args):
             n_layers=args.n_layers, n_heads=args.n_heads, d_model=args.d_model,
         )
         _apply_pp_gate_overrides(config, args)
+        _apply_semantic_overrides(config, args)
         _apply_energy_overrides(config, args)
         model = PPTransformerLMSemantic(config)
     elif args.model_type == 'precision_token':
@@ -1152,7 +1191,7 @@ def train(args):
     if args.init_from:
         if not os.path.exists(args.init_from):
             raise FileNotFoundError(f"init_from checkpoint not found: {args.init_from}")
-        state = torch.load(args.init_from, map_location=device)
+        state = normalize_state_dict(torch.load(args.init_from, map_location=device))
         try:
             model.load_state_dict(state)
         except RuntimeError as exc:
@@ -1210,6 +1249,24 @@ def train(args):
                     print(
                         "Skipping full-model torch.compile for hybrid TD variants. "
                         "Using fused control-scan kernel only to avoid multi-graph recompilation stalls."
+                    )
+            elif args.model_type == 'precision_semantic':
+                if hasattr(model, "base"):
+                    try:
+                        print(
+                            "Compiling semantic base core with torch.compile(mode='max-autotune-no-cudagraphs'). "
+                            "Keeping semantic controller wrapper eager to avoid graph-fragment/recompile stalls."
+                        )
+                        model.base = torch.compile(model.base, mode="max-autotune-no-cudagraphs")
+                    except Exception as e:
+                        print(
+                            "Warning: semantic base-core compile failed; running eager wrapper+base. "
+                            f"Reason: {e}"
+                        )
+                else:
+                    print(
+                        "Skipping full-model torch.compile for precision_semantic wrapper. "
+                        "Using eager semantic controller path."
                     )
             else:
                 print("Compiling model with torch.compile (control scan is compiler-disabled).")
@@ -1572,6 +1629,23 @@ if __name__ == '__main__':
     parser.add_argument('--pp_nll_lam', type=float, default=None, help="Token-gate EMA rate for precision_token/precision_hybrid.")
     parser.add_argument('--pp_nll_k_g', type=float, default=None, help="Token-gate slope for precision_token/precision_hybrid.")
     parser.add_argument('--pp_nll_delta_e_scale', type=float, default=None, help="Token-gate delta-e scale for precision_token/precision_hybrid.")
+    parser.add_argument('--sem_basis_rank', type=int, default=None, help="Semantic: local PCA rank.")
+    parser.add_argument('--sem_k_alpha', type=float, default=None, help="Semantic: K_sem step size eta.")
+    parser.add_argument('--sem_probe_layers', type=str, default=None, help="Semantic: comma-separated layer list for probing.")
+    parser.add_argument('--sem_probe_delta', type=float, default=None, help="Semantic: finite-difference delta for slope.")
+    parser.add_argument('--sem_probe_interval', type=int, default=None, help="Semantic: run probe/control every N forwards (N>=1).")
+    parser.add_argument('--sem_probe_leverage_q', type=float, default=None, help="Semantic: leverage quantile in [0,1].")
+    parser.add_argument('--sem_slope_tau', type=float, default=None, help="Semantic: trust threshold on |dL/dK|.")
+    parser.add_argument('--sem_slope_step_clip', type=float, default=None, help="Semantic: clip magnitude for K_sem step.")
+    parser.add_argument('--sem_objective_mode', type=str, choices=['nll', 'pseudo'], default=None, help="Semantic: objective for slope probe.")
+    parser.add_argument('--sem_probe_kl_lam', type=float, default=None, help="Semantic: KL weight for pseudo objective.")
+    parser.add_argument('--sem_probe_disable', action='store_true', help="Semantic: disable slope probing.")
+    parser.add_argument('--sem_component_only', action='store_true', help="Semantic: control projected component only.")
+    parser.add_argument('--sem_component_all', action='store_true', help="Semantic: control full innovation.")
+    parser.add_argument('--sem_rest_enable', action='store_true', help="Semantic: enable constrained K_rest control.")
+    parser.add_argument('--sem_rest_disable', action='store_true', help="Semantic: disable K_rest control.")
+    parser.add_argument('--sem_rest_k_alpha', type=float, default=None, help="Semantic: K_rest step size eta.")
+    parser.add_argument('--sem_rest_band', type=float, default=None, help="Semantic: max |K_rest-K0| band.")
     parser.add_argument('--pp_hybrid_w_internal', type=float, default=None, help="Hybrid gate weight for internal error.")
     parser.add_argument('--pp_hybrid_w_token', type=float, default=None, help="Hybrid gate weight for token error.")
     parser.add_argument('--pp_hybrid_true_internal', action='store_true', help="Hybrid: use true internal mismatch energy (e_int) for internal channel.")

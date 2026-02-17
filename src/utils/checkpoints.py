@@ -17,7 +17,14 @@ def normalize_state_dict(state):
             return {k[len(prefix):] if k.startswith(prefix) else k: v for k, v in d.items()}
         return d
 
+    def _strip_nested_segment(d, segment):
+        if any(segment in k for k in d):
+            return {k.replace(segment, ""): v for k, v in d.items()}
+        return d
+
     for _ in range(2):
         state = _strip_prefix(state, "module.")
         state = _strip_prefix(state, "_orig_mod.")
+        state = _strip_nested_segment(state, "module.")
+        state = _strip_nested_segment(state, "_orig_mod.")
     return state

@@ -853,8 +853,13 @@ class PPBlock(nn.Module):
         G_seq: torch.Tensor,    # [B,T,1]
         init_states: Dict[str, torch.Tensor],  # keys: R,P,M,V,E each [B,1,1]
         delta_e_seq: Optional[torch.Tensor] = None,  # [B,T,1]
+        k_override: Optional[torch.Tensor] = None,  # [B,T,1]
+        k_base_override: Optional[torch.Tensor] = None,  # [B,T,1]
+        basis_override: Optional[torch.Tensor] = None,  # [D,r] or [D]
+        component_only: bool = False,
         return_full_states: bool = False,
         return_internal_energy: bool = False,
+        return_innovation: bool = False,
         need_aux_stats: bool = True,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
         eps = u - u_hat
@@ -972,6 +977,8 @@ class PPBlock(nn.Module):
         )
 
         K_apply = K_seq.detach() if self.cfg.detach_gates else K_seq
+        if k_override is not None:
+            K_apply = k_override
         if self.cfg.ctrl_K_slew_limit is not None:
             delta = float(self.cfg.ctrl_K_slew_limit)
             if delta > 0:
@@ -985,17 +992,46 @@ class PPBlock(nn.Module):
             if warm > 0:
                 K_apply = K_apply.clone()
                 K_apply[:, :warm, :] = 0.0
-        if self.cfg.gate_fuse_mode != "none":
-            G_apply = G_seq.detach() if self.cfg.detach_gates else G_seq
-            if self.cfg.gate_fuse_mode == "k":
-                K_apply = K_apply * G_apply
-                u_fused = u_hat + K_apply * (u - u_hat)
-            elif self.cfg.gate_fuse_mode == "fusion":
-                u_fused = u_hat + K_apply * (u - u_hat) * G_apply
+        d = u - u_hat
+        if component_only and basis_override is not None:
+            Bmat = basis_override
+            if Bmat.dim() == 1:
+                Bmat = Bmat.unsqueeze(-1)
+            # geqrf/qr is not implemented for bf16 on CUDA; do QR in fp32 then cast back.
+            Bmat = Bmat.to(device=d.device, dtype=torch.float32)
+            Bmat, _ = torch.linalg.qr(Bmat, mode="reduced")
+            Bmat = Bmat.to(dtype=d.dtype)
+            z = torch.matmul(d, Bmat)
+            d_sem = torch.matmul(z, Bmat.transpose(0, 1))
+            d_rest = d - d_sem
+
+            K_rest = k_base_override
+            if K_rest is None:
+                K_rest = K_seq.detach() if self.cfg.detach_gates else K_seq
+
+            if self.cfg.gate_fuse_mode != "none":
+                G_apply = G_seq.detach() if self.cfg.detach_gates else G_seq
+                if self.cfg.gate_fuse_mode == "k":
+                    K_sem = K_apply * G_apply
+                    u_fused = u_hat + K_sem * d_sem + K_rest * d_rest
+                elif self.cfg.gate_fuse_mode == "fusion":
+                    u_fused = u_hat + (K_apply * d_sem * G_apply) + K_rest * d_rest
+                else:
+                    u_fused = u_hat + K_apply * d_sem + K_rest * d_rest
             else:
-                u_fused = u_hat + K_apply * (u - u_hat)
+                u_fused = u_hat + K_apply * d_sem + K_rest * d_rest
         else:
-            u_fused = u_hat + K_apply * (u - u_hat)
+            if self.cfg.gate_fuse_mode != "none":
+                G_apply = G_seq.detach() if self.cfg.detach_gates else G_seq
+                if self.cfg.gate_fuse_mode == "k":
+                    K_apply = K_apply * G_apply
+                    u_fused = u_hat + K_apply * d
+                elif self.cfg.gate_fuse_mode == "fusion":
+                    u_fused = u_hat + K_apply * d * G_apply
+                else:
+                    u_fused = u_hat + K_apply * d
+            else:
+                u_fused = u_hat + K_apply * d
         s_new = s + u_fused
 
         if need_aux_stats:
@@ -1045,11 +1081,16 @@ class PPBlock(nn.Module):
             aux = {}
 
         aux_full = {}
-        if return_internal_energy or return_full_states:
-            aux_full = {
-                "e": e.detach(),
-                "e_int": e_int.detach(),
-            }
+        if return_internal_energy or return_full_states or return_innovation:
+            if return_internal_energy or return_full_states:
+                aux_full = {
+                    "e": e.detach(),
+                    "e_int": e_int.detach(),
+                }
+            if return_innovation:
+                # Minimal innovation traces needed by semantic controller first-pass.
+                aux_full["d"] = d.detach()
+                aux_full["K"] = K_seq.detach()
         if return_full_states:
             assert z2_seq is not None
             assert c_seq is not None
@@ -1081,8 +1122,13 @@ class PPBlock(nn.Module):
         delta_e_seq: Optional[torch.Tensor] = None,
         delta_e_attn: Optional[torch.Tensor] = None,
         delta_e_mlp: Optional[torch.Tensor] = None,
+        k_override: Optional[torch.Tensor] = None,
+        k_base_override: Optional[torch.Tensor] = None,
+        basis_override: Optional[torch.Tensor] = None,
+        component_only: bool = False,
         return_full_states: bool = False,
         return_internal_energy: bool = False,
+        return_innovation: bool = False,
         need_aux_stats: bool = True,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         B, T, _ = s.shape
@@ -1105,6 +1151,9 @@ class PPBlock(nn.Module):
         }
 
         attn_delta = delta_e_attn if delta_e_attn is not None else delta_e_seq
+        attn_k = k_override.get("attn") if isinstance(k_override, dict) else k_override
+        attn_k_base = k_base_override.get("attn") if isinstance(k_base_override, dict) else k_base_override
+        attn_basis = basis_override.get("attn") if isinstance(basis_override, dict) else basis_override
         s, aux, aux_full = self._gated_fuse(
             s,
             u,
@@ -1112,12 +1161,17 @@ class PPBlock(nn.Module):
             G_seq,
             init_attn,
             delta_e_seq=attn_delta,
+            k_override=attn_k,
+            k_base_override=attn_k_base,
+            basis_override=attn_basis,
+            component_only=component_only,
             return_full_states=return_full_states,
             return_internal_energy=return_internal_energy,
+            return_innovation=return_innovation,
             need_aux_stats=need_aux_stats,
         )
         aux_all.update({f"attn_{k}": v for k, v in aux.items()})
-        if return_full_states or return_internal_energy:
+        if return_full_states or return_internal_energy or return_innovation:
             for k, v in aux_full.items():
                 aux_all[f"attn_{k}"] = v
         
@@ -1135,6 +1189,9 @@ class PPBlock(nn.Module):
         }
 
         mlp_delta = delta_e_mlp if delta_e_mlp is not None else delta_e_seq
+        mlp_k = k_override.get("mlp") if isinstance(k_override, dict) else k_override
+        mlp_k_base = k_base_override.get("mlp") if isinstance(k_base_override, dict) else k_base_override
+        mlp_basis = basis_override.get("mlp") if isinstance(basis_override, dict) else basis_override
         s, aux, aux_full = self._gated_fuse(
             s,
             u,
@@ -1142,12 +1199,17 @@ class PPBlock(nn.Module):
             G_seq,
             init_mlp,
             delta_e_seq=mlp_delta,
+            k_override=mlp_k,
+            k_base_override=mlp_k_base,
+            basis_override=mlp_basis,
+            component_only=component_only,
             return_full_states=return_full_states,
             return_internal_energy=return_internal_energy,
+            return_innovation=return_innovation,
             need_aux_stats=need_aux_stats,
         )
         aux_all.update({f"mlp_{k}": v for k, v in aux.items()})
-        if return_full_states or return_internal_energy:
+        if return_full_states or return_internal_energy or return_innovation:
             for k, v in aux_full.items():
                 aux_all[f"mlp_{k}"] = v
 
@@ -1252,6 +1314,11 @@ class PPTransformerLM(nn.Module):
         need_aux_stats: Optional[bool] = None,
         gate_override: Optional[torch.Tensor] = None,
         delta_e_override: Optional[torch.Tensor] = None,
+        k_override: Optional[torch.Tensor] = None,
+        k_base_override: Optional[torch.Tensor] = None,
+        basis_override: Optional[torch.Tensor] = None,
+        component_only: bool = False,
+        return_innovation: bool = False,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         B, T = idx.shape
         if T > self.cfg.max_seq_len:
@@ -1260,6 +1327,12 @@ class PPTransformerLM(nn.Module):
             raise ValueError("gate_override length must match number of layers")
         if isinstance(delta_e_override, (list, tuple)) and len(delta_e_override) != len(self.blocks):
             raise ValueError("delta_e_override length must match number of layers")
+        if isinstance(k_override, (list, tuple)) and len(k_override) != len(self.blocks):
+            raise ValueError("k_override length must match number of layers")
+        if isinstance(k_base_override, (list, tuple)) and len(k_base_override) != len(self.blocks):
+            raise ValueError("k_base_override length must match number of layers")
+        if isinstance(basis_override, (list, tuple)) and len(basis_override) != len(self.blocks):
+            raise ValueError("basis_override length must match number of layers")
 
         pos = torch.arange(0, T, device=idx.device).unsqueeze(0)
         s = self.tok_emb(idx) + self.pos_emb(pos)
@@ -1272,6 +1345,9 @@ class PPTransformerLM(nn.Module):
             # Anchored gate computed from current state (multi-timescale, low-latency channel)
             layer_gate = gate_override[li] if isinstance(gate_override, (list, tuple)) else gate_override
             layer_delta = delta_e_override[li] if isinstance(delta_e_override, (list, tuple)) else delta_e_override
+            layer_k = k_override[li] if isinstance(k_override, (list, tuple)) else k_override
+            layer_k_base = k_base_override[li] if isinstance(k_base_override, (list, tuple)) else k_base_override
+            layer_basis = basis_override[li] if isinstance(basis_override, (list, tuple)) else basis_override
             need_auto = (layer_gate is None) or (layer_delta is None)
             if need_auto:
                 G_auto, delta_seq, delta_e_auto = self._anchored_gate_G(s, idx)
@@ -1302,8 +1378,13 @@ class PPTransformerLM(nn.Module):
                 delta_e_seq=delta_e_seq,
                 delta_e_attn=delta_attn,
                 delta_e_mlp=delta_mlp,
+                k_override=layer_k,
+                k_base_override=layer_k_base,
+                basis_override=layer_basis,
+                component_only=component_only,
                 return_full_states=return_full_states,
                 return_internal_energy=return_internal_energy,
+                return_innovation=return_innovation,
                 need_aux_stats=collect_aux_stats,
             )
 
@@ -1316,7 +1397,7 @@ class PPTransformerLM(nn.Module):
                 aux_out[f"layer{li}_mlp_K_mean"] = aux["mlp_K_mean"]
                 aux_out[f"layer{li}_mlp_c_mean"] = aux["mlp_c_mean"]
 
-            if return_full_states and return_aux:
+            if (return_full_states or return_innovation) and return_aux:
                 # store full sequences for downstream metrics (AUC, Spearman, ratios)
                 aux_out[f"layer{li}_delta"] = delta_seq.detach()
                 aux_out[f"layer{li}_G"] = G_seq.detach()
