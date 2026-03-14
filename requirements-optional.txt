@@ -1,1 +1,1 @@
-pretty_midi==0.2.10
+pretty_midi==0.2.11
