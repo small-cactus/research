@@ -1,0 +1,75 @@
+﻿{
+  "version": 1,
+  "datasets": {
+    "maestro_test": {
+      "dataset_arg": "maestro_test",
+      "data_path": "data/realworld/maestro_tokens/test.bin",
+      "baselines": {
+        "standard": "outputs/checkpoints/maestro_v1",
+        "precision": "outputs/checkpoints/maestro_v1",
+        "precision_token": "outputs/checkpoints/maestro_token_v1"
+      },
+      "hybrid_dir_template": "outputs/checkpoints/maestro_hybrid_{variant}"
+    },
+    "wikitext_sp_test": {
+      "dataset_arg": "wikitext_sp_test",
+      "data_path": "data/realworld/wikitext2_sp_tokens/test.bin",
+      "baselines": {
+        "standard": "outputs/checkpoints/wikitext2_sp_v1",
+        "precision": "outputs/checkpoints/wikitext2_sp_v1",
+        "precision_token": "outputs/checkpoints/wikitext2_sp_token_v1"
+      },
+      "hybrid_dir_template": "outputs/checkpoints/wikitext2_sp_hybrid_{variant}"
+    },
+    "shiftmix_test": {
+      "dataset_arg": "shiftmix_test",
+      "data_path": "data/realworld/shiftmix_wt2_ptb/test.bin",
+      "baselines": {
+        "standard": "outputs/checkpoints/wikitext2_sp_v1",
+        "precision": "outputs/checkpoints/wikitext2_sp_v1",
+        "precision_token": "outputs/checkpoints/wikitext2_sp_token_v1"
+      },
+      "hybrid_dir_template": "outputs/checkpoints/wikitext2_sp_hybrid_{variant}"
+    },
+    "opportunity_test": {
+      "dataset_arg": "opportunity_test",
+      "data_path": "data/realworld/opportunity_tokens/test.bin",
+      "baselines": {
+        "standard": "outputs/checkpoints/opportunity_v1",
+        "precision": "outputs/checkpoints/opportunity_v1",
+        "precision_token": "outputs/checkpoints/opportunity_token"
+      },
+      "hybrid_dir_template": "outputs/checkpoints/opportunity_hybrid_{variant}"
+    },
+    "opportunity_shifted_test": {
+      "dataset_arg": "opportunity_shifted_test",
+      "data_path": "data/realworld/opportunity_shifted_tokens/test.bin",
+      "baselines": {
+        "standard": "outputs/checkpoints/opportunity_v1",
+        "precision": "outputs/checkpoints/opportunity_v1",
+        "precision_token": "outputs/checkpoints/opportunity_token"
+      },
+      "hybrid_dir_template": "outputs/checkpoints/opportunity_hybrid_{variant}"
+    },
+    "synthetic_shifted_test": {
+      "dataset_arg": "synthetic_shifted_test",
+      "data_path": "data/synthetic_shifted_tokens/test.bin",
+      "baselines": {
+        "standard": "outputs/checkpoints/seed_1337",
+        "precision": "outputs/checkpoints/seed_1337",
+        "precision_token": "outputs/checkpoints/precision_token_synth"
+      },
+      "hybrid_dir_template": "outputs/checkpoints/synth_hybrid_{variant}"
+    },
+    "paper_synthetic_shifted": {
+      "dataset_arg": "test_shifted",
+      "data_path": "data/test_shifted.bin",
+      "baselines": {
+        "standard": "outputs/checkpoints/seed_1337",
+        "precision": "outputs/checkpoints/seed_1337",
+        "precision_token": "outputs/checkpoints/precision_token_synth"
+      },
+      "hybrid_dir_template": "outputs/checkpoints/synth_hybrid_{variant}"
+    }
+  }
+}

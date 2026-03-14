@@ -1,0 +1,12 @@
+﻿{
+  "paper_synthetic_shifted": {
+    "dataset_arg": "test_shifted",
+    "data_path": "data/test_shifted.bin",
+    "note": "Paper-aligned synthetic shift (root test_shifted.bin)."
+  },
+  "synthetic_shifted_tokens": {
+    "dataset_arg": "synthetic_shifted_test",
+    "data_path": "data/synthetic_shifted_tokens/test.bin",
+    "note": "New synthetic shifted tokens built by scripts/build_synth_shifted.py."
+  }
+}
