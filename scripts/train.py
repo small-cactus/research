@@ -34,7 +34,7 @@ _PRECISION_HYBRID_TYPES = ('precision_hybrid', 'precision_hybrid_memory', 'preci
 _PRECISION_ALL_TYPES = ('precision', 'precision_semantic', 'precision_token') + _PRECISION_HYBRID_TYPES
 from src.data.generate_data import ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
 from src.utils import paths
-from src.utils.checkpoints import unwrap_model, normalize_state_dict
+from src.utils.checkpoints import unwrap_model, normalize_state_dict, remap_state_dict_for_model
 
 def _arc2_special_tokens(vocab_size):
     names = ["TASK_START", "TASK_END", "TRAIN", "TEST", "PAIR", "INPUT", "OUTPUT"]
@@ -1095,6 +1095,8 @@ def train(args):
             cfg.semantic_probe_interval = max(1, int(run_args.sem_probe_interval))
         if run_args.sem_probe_leverage_q is not None:
             cfg.semantic_probe_leverage_q = float(run_args.sem_probe_leverage_q)
+        if run_args.sem_probe_batch_size is not None:
+            cfg.semantic_probe_batch_size = max(0, int(run_args.sem_probe_batch_size))
         if run_args.sem_slope_tau is not None:
             cfg.semantic_slope_tau = float(run_args.sem_slope_tau)
         if run_args.sem_slope_step_clip is not None:
@@ -1192,6 +1194,7 @@ def train(args):
         if not os.path.exists(args.init_from):
             raise FileNotFoundError(f"init_from checkpoint not found: {args.init_from}")
         state = normalize_state_dict(torch.load(args.init_from, map_location=device))
+        state = remap_state_dict_for_model(state, model)
         try:
             model.load_state_dict(state)
         except RuntimeError as exc:
@@ -1581,7 +1584,7 @@ if __name__ == '__main__':
     parser.add_argument('--normal', action='store_true', help="Use run_experiment --normal training defaults.")
     parser.add_argument('--model_type', type=str, required=True, choices=['standard', 'standard_plus', 'precision', 'precision_semantic', 'precision_token', 'precision_hybrid', 'precision_hybrid_memory', 'precision_hybrid_multistep'])
     parser.add_argument('--data_dir', type=str, default=str(paths.DATA_DIR))
-    parser.add_argument('--dataset', type=str, choices=['normal', 'shifted', 'noise', 'recursive', 'associative', 'arc2', 'maestro', 'wikitext2', 'wikitext2_sp', 'shiftmix', 'opportunity', 'regime_hsmm'], help="Dataset shorthand (sets data_dir).")
+    parser.add_argument('--dataset', type=str, choices=['normal', 'shifted', 'noise', 'recursive', 'associative', 'arc2', 'maestro', 'wikitext2', 'wikitext2_sp', 'shiftmix', 'opportunity', 'regime_hsmm', 'instruct'], help="Dataset shorthand (sets data_dir).")
     parser.add_argument('--checkpoint_dir', type=str, default=str(paths.CHECKPOINT_DIR))
     parser.add_argument('--init_from', type=str, default=None, help="Optional checkpoint path to initialize weights.")
     parser.add_argument('--batch_size', type=int, default=32) # Standard small batch
@@ -1637,8 +1640,9 @@ if __name__ == '__main__':
     parser.add_argument('--sem_probe_leverage_q', type=float, default=None, help="Semantic: leverage quantile in [0,1].")
     parser.add_argument('--sem_slope_tau', type=float, default=None, help="Semantic: trust threshold on |dL/dK|.")
     parser.add_argument('--sem_slope_step_clip', type=float, default=None, help="Semantic: clip magnitude for K_sem step.")
-    parser.add_argument('--sem_objective_mode', type=str, choices=['nll', 'pseudo'], default=None, help="Semantic: objective for slope probe.")
+    parser.add_argument('--sem_objective_mode', type=str, choices=['nll', 'pseudo', 'mi_kl'], default=None, help="Semantic: objective for slope probe.")
     parser.add_argument('--sem_probe_kl_lam', type=float, default=None, help="Semantic: KL weight for pseudo objective.")
+    parser.add_argument('--sem_probe_batch_size', type=int, default=None, help="Semantic: probe pass batch size (0 uses full batch).")
     parser.add_argument('--sem_probe_disable', action='store_true', help="Semantic: disable slope probing.")
     parser.add_argument('--sem_component_only', action='store_true', help="Semantic: control projected component only.")
     parser.add_argument('--sem_component_all', action='store_true', help="Semantic: control full innovation.")
@@ -1795,9 +1799,11 @@ if __name__ == '__main__':
             args.data_dir = str(paths.DATA_DIR / "realworld" / "opportunity_tokens")
         elif args.dataset == 'regime_hsmm':
             args.data_dir = str(paths.DATA_DIR / "synthetic_regime_hsmm_tokens")
+        elif args.dataset == 'instruct':
+            args.data_dir = str(paths.DATA_DIR / "Instruct")
         else:
             args.data_dir = str(paths.DATA_DIR)
-    if args.dataset == 'opportunity' and not _arg_provided("--vocab_size"):
+    if not _arg_provided("--vocab_size"):
         meta_path = os.path.join(args.data_dir, "dataset_meta.json")
         if os.path.exists(meta_path):
             try:

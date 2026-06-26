@@ -42,9 +42,10 @@ class PPSemanticConfig(PPConfig):
     semantic_probe_layers: str = "3"
     semantic_probe_delta: float = 0.10
     semantic_probe_leverage_q: float = 0.70
+    semantic_probe_batch_size: int = 0  # 0 => use full batch for probe passes
     semantic_slope_tau: float = 0.02
     semantic_slope_step_clip: float = 0.25
-    semantic_objective_mode: str = "nll"  # nll | pseudo
+    semantic_objective_mode: str = "mi_kl"  # nll | pseudo | mi_kl
     semantic_probe_kl_lam: float = 0.25
 
 
@@ -242,15 +243,29 @@ class PPTransformerLMSemantic(nn.Module):
             nll = -logp.gather(dim=-1, index=tgt).squeeze(-1)  # [B,T-1]
             return nll.mean(dim=-1)  # [B]
 
-        # Inference-safe pseudo objective:
-        # L = -log pK(y*) + lambda * KL(pK || p0), y*=argmax(p0).
+        # Inference-safe pseudo / belief-only objectives.
+        # Common terms on the last-token predictive distribution.
         lam = float(self.cfg.semantic_probe_kl_lam)
         logp = F.log_softmax(logits[:, -1, :], dim=-1)
         p = torch.exp(logp)
         logp0 = F.log_softmax(logits0[:, -1, :], dim=-1).detach()
+        KL = (p * (logp - logp0)).sum(dim=-1)  # [B]
+
+        if mode == "mi_kl":
+            # No-ground-truth proxy from report2/report3:
+            # maximize context-sensitive information I_model while keeping trust-region
+            # to baseline belief (KL to p0). We minimize:
+            # L = -KL(p || p_bar) + lam * KL(p || p0).
+            if p.shape[0] > 1:
+                p_bar = torch.clamp(p.mean(dim=0, keepdim=True).detach(), min=1e-9)
+                info = (p * (logp - torch.log(p_bar))).sum(dim=-1)
+                return -info + lam * KL
+            # Batch-1 fallback uses pseudo target + trust penalty.
+
+        # Pseudo objective:
+        # L = -log pK(y*) + lambda * KL(pK || p0), y*=argmax(p0).
         y_star = torch.argmax(logp0, dim=-1, keepdim=True)
         nll_star = -logp.gather(dim=-1, index=y_star).squeeze(-1)  # [B]
-        KL = (p * (logp - logp0)).sum(dim=-1)  # [B]
         return nll_star + lam * KL
 
     def _build_k_overrides(
@@ -267,6 +282,7 @@ class PPTransformerLMSemantic(nn.Module):
         eta_rest = float(self.cfg.semantic_rest_k_alpha)
         probe_delta = float(self.cfg.semantic_probe_delta)
         lev_q = float(self.cfg.semantic_probe_leverage_q)
+        probe_batch_size = max(0, int(getattr(self.cfg, "semantic_probe_batch_size", 0)))
         slope_tau = float(self.cfg.semantic_slope_tau)
         step_clip = float(self.cfg.semantic_slope_step_clip)
         rest_band = max(0.0, float(self.cfg.semantic_rest_band))
@@ -315,58 +331,80 @@ class PPTransformerLMSemantic(nn.Module):
                 q = min(1.0, max(0.0, float(lev_q)))
                 lev_thr = torch.quantile(lev.view(-1), q)
                 lev_mask = (lev >= lev_thr).to(dtype=dtype)  # [B,1,1]
+                probe_idx = torch.arange(B, device=device)
+                if probe_batch_size > 0 and probe_batch_size < B:
+                    lev_vec = lev.view(B)
+                    probe_idx = torch.topk(lev_vec, k=probe_batch_size, largest=True, sorted=False).indices
+                idx_probe = idx.index_select(0, probe_idx)
+                logits0_probe = logits0.index_select(0, probe_idx)
+                lev_mask_probe = lev_mask.index_select(0, probe_idx)
+                k_base_probe = []
+                for lj in range(L):
+                    k_base_probe.append(
+                        {
+                            "attn": k_base[lj]["attn"].index_select(0, probe_idx),
+                            "mlp": k_base[lj]["mlp"].index_select(0, probe_idx),
+                        }
+                    )
 
                 kp = [{"attn": None, "mlp": None} for _ in range(L)]
                 km = [{"attn": None, "mlp": None} for _ in range(L)]
-                kp[li]["attn"] = torch.clamp(k_base[li]["attn"] + probe_delta * lev_mask, 0.0, 1.0)
-                kp[li]["mlp"] = torch.clamp(k_base[li]["mlp"] + probe_delta * lev_mask, 0.0, 1.0)
-                km[li]["attn"] = torch.clamp(k_base[li]["attn"] - probe_delta * lev_mask, 0.0, 1.0)
-                km[li]["mlp"] = torch.clamp(k_base[li]["mlp"] - probe_delta * lev_mask, 0.0, 1.0)
+                kp[li]["attn"] = torch.clamp(k_base_probe[li]["attn"] + probe_delta * lev_mask_probe, 0.0, 1.0)
+                kp[li]["mlp"] = torch.clamp(k_base_probe[li]["mlp"] + probe_delta * lev_mask_probe, 0.0, 1.0)
+                km[li]["attn"] = torch.clamp(k_base_probe[li]["attn"] - probe_delta * lev_mask_probe, 0.0, 1.0)
+                km[li]["mlp"] = torch.clamp(k_base_probe[li]["mlp"] - probe_delta * lev_mask_probe, 0.0, 1.0)
 
                 with torch.no_grad():
                     lp, _ = self.base(
-                        idx,
+                        idx_probe,
                         return_aux=False,
                         return_full_states=False,
                         k_override=kp,
-                        k_base_override=k_base,
+                        k_base_override=k_base_probe,
                         basis_override=basis_list,
                         component_only=bool(self.cfg.semantic_component_only),
                     )
                     lm, _ = self.base(
-                        idx,
+                        idx_probe,
                         return_aux=False,
                         return_full_states=False,
                         k_override=km,
-                        k_base_override=k_base,
+                        k_base_override=k_base_probe,
                         basis_override=basis_list,
                         component_only=bool(self.cfg.semantic_component_only),
                     )
-                Lp = self._objective_per_sample(lp, logits0, idx)
-                Lm = self._objective_per_sample(lm, logits0, idx)
-                dL_fd = (Lp - Lm)
-                slope = ((Lp - Lm) / (2.0 * probe_delta)).unsqueeze(-1).unsqueeze(-1)  # [B,1,1]
-                trust = (slope.abs() >= slope_tau).to(dtype=dtype)
-                step_sem = (-eta_sem * slope) * trust * lev_mask
+                Lp_probe = self._objective_per_sample(lp, logits0_probe, idx_probe)
+                Lm_probe = self._objective_per_sample(lm, logits0_probe, idx_probe)
+                dL_fd_probe = (Lp_probe - Lm_probe)
+                slope_probe = ((Lp_probe - Lm_probe) / (2.0 * probe_delta)).unsqueeze(-1).unsqueeze(-1)  # [Bp,1,1]
+                trust_probe = (slope_probe.abs() >= slope_tau).to(dtype=dtype)
+                step_sem_probe = (-eta_sem * slope_probe) * trust_probe * lev_mask_probe
                 if step_clip > 0:
-                    step_sem = torch.clamp(step_sem, -step_clip, step_clip)
+                    step_sem_probe = torch.clamp(step_sem_probe, -step_clip, step_clip)
+                step_sem = torch.zeros((B, 1, 1), device=device, dtype=dtype)
+                step_sem = step_sem.index_copy(0, probe_idx, step_sem_probe.to(dtype=dtype))
+                slope = torch.zeros((B, 1, 1), device=device, dtype=dtype).index_copy(0, probe_idx, slope_probe.to(dtype=dtype))
+                trust = torch.zeros((B, 1, 1), device=device, dtype=dtype).index_copy(0, probe_idx, trust_probe.to(dtype=dtype))
+                Lp = torch.zeros((B,), device=device, dtype=dtype).index_copy(0, probe_idx, Lp_probe.to(dtype=dtype))
+                Lm = torch.zeros((B,), device=device, dtype=dtype).index_copy(0, probe_idx, Lm_probe.to(dtype=dtype))
+                dL_fd = torch.zeros((B,), device=device, dtype=dtype).index_copy(0, probe_idx, dL_fd_probe.to(dtype=dtype))
 
                 if rest_enable:
                     kp_rest = [{"attn": None, "mlp": None} for _ in range(L)]
                     km_rest = [{"attn": None, "mlp": None} for _ in range(L)]
                     kb_p = [{"attn": None, "mlp": None} for _ in range(L)]
                     kb_m = [{"attn": None, "mlp": None} for _ in range(L)]
-                    kp_rest[li]["attn"] = k_base[li]["attn"]
-                    kp_rest[li]["mlp"] = k_base[li]["mlp"]
-                    km_rest[li]["attn"] = k_base[li]["attn"]
-                    km_rest[li]["mlp"] = k_base[li]["mlp"]
-                    kb_p[li]["attn"] = torch.clamp(k_base[li]["attn"] + probe_delta * lev_mask, 0.0, 1.0)
-                    kb_p[li]["mlp"] = torch.clamp(k_base[li]["mlp"] + probe_delta * lev_mask, 0.0, 1.0)
-                    kb_m[li]["attn"] = torch.clamp(k_base[li]["attn"] - probe_delta * lev_mask, 0.0, 1.0)
-                    kb_m[li]["mlp"] = torch.clamp(k_base[li]["mlp"] - probe_delta * lev_mask, 0.0, 1.0)
+                    kp_rest[li]["attn"] = k_base_probe[li]["attn"]
+                    kp_rest[li]["mlp"] = k_base_probe[li]["mlp"]
+                    km_rest[li]["attn"] = k_base_probe[li]["attn"]
+                    km_rest[li]["mlp"] = k_base_probe[li]["mlp"]
+                    kb_p[li]["attn"] = torch.clamp(k_base_probe[li]["attn"] + probe_delta * lev_mask_probe, 0.0, 1.0)
+                    kb_p[li]["mlp"] = torch.clamp(k_base_probe[li]["mlp"] + probe_delta * lev_mask_probe, 0.0, 1.0)
+                    kb_m[li]["attn"] = torch.clamp(k_base_probe[li]["attn"] - probe_delta * lev_mask_probe, 0.0, 1.0)
+                    kb_m[li]["mlp"] = torch.clamp(k_base_probe[li]["mlp"] - probe_delta * lev_mask_probe, 0.0, 1.0)
                     with torch.no_grad():
                         lp_r, _ = self.base(
-                            idx,
+                            idx_probe,
                             return_aux=False,
                             return_full_states=False,
                             k_override=kp_rest,
@@ -375,7 +413,7 @@ class PPTransformerLMSemantic(nn.Module):
                             component_only=bool(self.cfg.semantic_component_only),
                         )
                         lm_r, _ = self.base(
-                            idx,
+                            idx_probe,
                             return_aux=False,
                             return_full_states=False,
                             k_override=km_rest,
@@ -383,13 +421,18 @@ class PPTransformerLMSemantic(nn.Module):
                             basis_override=basis_list,
                             component_only=bool(self.cfg.semantic_component_only),
                         )
-                    Lp_r = self._objective_per_sample(lp_r, logits0, idx)
-                    Lm_r = self._objective_per_sample(lm_r, logits0, idx)
-                    slope_rest = ((Lp_r - Lm_r) / (2.0 * probe_delta)).unsqueeze(-1).unsqueeze(-1)
-                    trust_rest = (slope_rest.abs() >= slope_tau).to(dtype=dtype)
-                    step_rest = (-eta_rest * slope_rest) * trust_rest * lev_mask
+                    Lp_r_probe = self._objective_per_sample(lp_r, logits0_probe, idx_probe)
+                    Lm_r_probe = self._objective_per_sample(lm_r, logits0_probe, idx_probe)
+                    slope_rest_probe = ((Lp_r_probe - Lm_r_probe) / (2.0 * probe_delta)).unsqueeze(-1).unsqueeze(-1)
+                    trust_rest_probe = (slope_rest_probe.abs() >= slope_tau).to(dtype=dtype)
+                    step_rest_probe = (-eta_rest * slope_rest_probe) * trust_rest_probe * lev_mask_probe
                     if rest_band > 0:
-                        step_rest = torch.clamp(step_rest, -rest_band, rest_band)
+                        step_rest_probe = torch.clamp(step_rest_probe, -rest_band, rest_band)
+                    step_rest = torch.zeros((B, 1, 1), device=device, dtype=dtype).index_copy(0, probe_idx, step_rest_probe.to(dtype=dtype))
+                    slope_rest = torch.zeros((B, 1, 1), device=device, dtype=dtype).index_copy(0, probe_idx, slope_rest_probe.to(dtype=dtype))
+                    trust_rest = torch.zeros((B, 1, 1), device=device, dtype=dtype).index_copy(0, probe_idx, trust_rest_probe.to(dtype=dtype))
+                    Lp_r = torch.zeros((B,), device=device, dtype=dtype).index_copy(0, probe_idx, Lp_r_probe.to(dtype=dtype))
+                    Lm_r = torch.zeros((B,), device=device, dtype=dtype).index_copy(0, probe_idx, Lm_r_probe.to(dtype=dtype))
                     stats[f"semantic_probe_layer{li}_rest_slope_mean"] = slope_rest.mean().detach()
                     stats[f"semantic_probe_layer{li}_rest_slope_abs_mean"] = slope_rest.abs().mean().detach()
                     stats[f"semantic_probe_layer{li}_rest_slope_sq_mean"] = (slope_rest * slope_rest).mean().detach()
@@ -407,8 +450,9 @@ class PPTransformerLMSemantic(nn.Module):
                 stats[f"semantic_probe_layer{li}_trust_frac"] = trust.mean().detach()
                 stats[f"semantic_probe_layer{li}_lev_frac"] = lev_mask.mean().detach()
                 stats[f"semantic_probe_layer{li}_active_frac"] = (trust * lev_mask).mean().detach()
-                lp_shift = (lp - logits0).abs().mean(dim=(1, 2))
-                lm_shift = (lm - logits0).abs().mean(dim=(1, 2))
+                stats[f"semantic_probe_layer{li}_batch_used"] = torch.tensor(float(idx_probe.shape[0]), device=device)
+                lp_shift = (lp - logits0_probe).abs().mean(dim=(1, 2))
+                lm_shift = (lm - logits0_probe).abs().mean(dim=(1, 2))
                 stats[f"semantic_probe_layer{li}_logit_shift_mean"] = (0.5 * (lp_shift + lm_shift)).mean().detach()
             step_layers_sem.append(step_sem)
             step_layers_rest.append(step_rest)

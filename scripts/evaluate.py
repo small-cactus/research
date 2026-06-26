@@ -23,7 +23,7 @@ from src.models.precision_transformer_internal import PPTransformerLM as PPTrans
 from src.models.precision_transformer_semantic import PPTransformerLMSemantic, PPSemanticConfig
 from src.data.generate_data import _arc2_task_generator, ARC2_MAX_TASK_TOKENS, ARC2_MAX_GRID
 from src.utils import paths
-from src.utils.checkpoints import normalize_state_dict
+from src.utils.checkpoints import normalize_state_dict, remap_state_dict_for_model
 from src.data.midi_tokenizer import MidiTokenizerConfig, build_vocab
 
 _PRECISION_HYBRID_TYPES = ('precision_hybrid', 'precision_hybrid_memory', 'precision_hybrid_multistep')
@@ -169,10 +169,18 @@ def _print_progress(prefix, current, total):
     sys.stderr.write(f"\r{prefix} [{bar}] {pct:3d}% ({current}/{total})")
     sys.stderr.flush()
 
-def _maybe_build_eval_cudagraph(model, model_type, device, block_size, batch_size=1, precision_fast=False):
+def _maybe_build_eval_cudagraph(
+    model,
+    model_type,
+    device,
+    block_size,
+    batch_size=1,
+    precision_fast=False,
+    allow_semantic_cudagraph=False,
+):
     if device != "cuda":
         return None
-    if model_type == "precision_semantic":
+    if model_type == "precision_semantic" and not allow_semantic_cudagraph:
         # Semantic model runs a two-pass control signal path; CUDA graph warmup
         # is not used by its fast-eval branch and can trigger expensive tracing.
         return None
@@ -850,6 +858,8 @@ def evaluate(args):
             cfg.semantic_probe_interval = max(1, int(run_args.sem_probe_interval))
         if run_args.sem_probe_leverage_q is not None:
             cfg.semantic_probe_leverage_q = float(run_args.sem_probe_leverage_q)
+        if run_args.sem_probe_batch_size is not None:
+            cfg.semantic_probe_batch_size = max(0, int(run_args.sem_probe_batch_size))
         if run_args.sem_slope_tau is not None:
             cfg.semantic_slope_tau = float(run_args.sem_slope_tau)
         if run_args.sem_slope_step_clip is not None:
@@ -981,6 +991,7 @@ def evaluate(args):
         if isinstance(obj, dict):
             return {k: _detach_state(v) for k, v in obj.items()}
         return obj
+    state = remap_state_dict_for_model(state, model)
     try:
         model.load_state_dict(state)
     except RuntimeError as e:
@@ -1178,6 +1189,11 @@ def evaluate(args):
         args.block_size,
         batch_size=batch_size,
         precision_fast=args.fast_eval,
+        allow_semantic_cudagraph=(
+            args.model_type == "precision_semantic"
+            and args.fast_eval
+            and bool(args.sem_probe_disable)
+        ),
     )
     
     # Optional: NLL-based gate for precision
@@ -1227,7 +1243,10 @@ def evaluate(args):
         with torch.no_grad():
             if args.model_type in _PRECISION_ALL_TYPES:
                 if args.fast_eval:
-                    if graph_logits is not None and args.model_type != "precision_semantic":
+                    if graph_logits is not None and (
+                        args.model_type != "precision_semantic"
+                        or bool(args.sem_probe_disable)
+                    ):
                         logits = graph_logits(x)
                         aux = {}
                     else:
@@ -1929,7 +1948,7 @@ if __name__ == '__main__':
     parser.add_argument('--n_heads', type=int, default=None)
     # analysis_mode removed, always on
     
-    parser.add_argument('--dataset', type=str, choices=['val', 'test_shifted', 'test_noise', 'test_recursive', 'test_associative', 'arc2', 'maestro_val', 'maestro_test', 'wikitext_val', 'wikitext_test', 'ptb_val', 'ptb_test', 'wikitext_sp_val', 'wikitext_sp_test', 'ptb_sp_val', 'ptb_sp_test', 'shiftmix_val', 'shiftmix_test', 'opportunity_val', 'opportunity_test', 'opportunity_shifted_val', 'opportunity_shifted_test', 'synthetic_shifted_val', 'synthetic_shifted_test', 'regime_hsmm_val', 'regime_hsmm_test'], help="Short name for dataset")
+    parser.add_argument('--dataset', type=str, choices=['val', 'test_shifted', 'test_noise', 'test_recursive', 'test_associative', 'arc2', 'maestro_val', 'maestro_test', 'wikitext_val', 'wikitext_test', 'ptb_val', 'ptb_test', 'wikitext_sp_val', 'wikitext_sp_test', 'ptb_sp_val', 'ptb_sp_test', 'shiftmix_val', 'shiftmix_test', 'opportunity_val', 'opportunity_test', 'opportunity_shifted_val', 'opportunity_shifted_test', 'synthetic_shifted_val', 'synthetic_shifted_test', 'regime_hsmm_val', 'regime_hsmm_test', 'instruct_val', 'instruct_test'], help="Short name for dataset")
     parser.add_argument('--force_r', type=float, default=None, help="Manually override R (expected noise) to a fixed value, disabling updates.")
     parser.add_argument('--grad_updates', action='store_true', help="Enable gradient updates during inference (Test-Time Training).")
     parser.add_argument('--ttt_lr', type=float, default=0.05, help="Learning rate for test-time updates.")
@@ -1971,8 +1990,9 @@ if __name__ == '__main__':
     parser.add_argument('--sem_probe_leverage_q', type=float, default=None, help="Semantic: leverage quantile in [0,1].")
     parser.add_argument('--sem_slope_tau', type=float, default=None, help="Semantic: trust threshold on |dL/dK|.")
     parser.add_argument('--sem_slope_step_clip', type=float, default=None, help="Semantic: clip magnitude for K_sem step.")
-    parser.add_argument('--sem_objective_mode', type=str, choices=['nll', 'pseudo'], default=None, help="Semantic: objective for slope probe.")
+    parser.add_argument('--sem_objective_mode', type=str, choices=['nll', 'pseudo', 'mi_kl'], default=None, help="Semantic: objective for slope probe.")
     parser.add_argument('--sem_probe_kl_lam', type=float, default=None, help="Semantic: KL weight for pseudo objective.")
+    parser.add_argument('--sem_probe_batch_size', type=int, default=None, help="Semantic: probe pass batch size (0 uses full batch).")
     parser.add_argument('--sem_probe_disable', action='store_true', help="Semantic: disable slope probing.")
     parser.add_argument('--sem_component_only', action='store_true', help="Semantic: control projected component only.")
     parser.add_argument('--sem_component_all', action='store_true', help="Semantic: control full innovation.")
@@ -2124,6 +2144,8 @@ if __name__ == '__main__':
             "synthetic_shifted_test": ("test.bin", str(paths.DATA_DIR / "synthetic_shifted_tokens"), None),
             "regime_hsmm_val": ("val.bin", str(paths.DATA_DIR / "synthetic_regime_hsmm_tokens"), None),
             "regime_hsmm_test": ("test.bin", str(paths.DATA_DIR / "synthetic_regime_hsmm_tokens"), None),
+            "instruct_val": ("val.bin", str(paths.DATA_DIR / "Instruct"), None),
+            "instruct_test": ("test.bin", str(paths.DATA_DIR / "Instruct"), None),
         }
 
         if run_args.dataset and run_args.dataset in dataset_map:
@@ -2159,6 +2181,11 @@ if __name__ == '__main__':
                 if run_args.n_layers is None: run_args.n_layers = 4
                 if run_args.n_heads is None: run_args.n_heads = 8
                 print("[Shift] Using --normal model defaults for eval (d_model=256, n_layers=4, n_heads=8).", file=sys.stderr)
+            if run_args.dataset in ("instruct_val", "instruct_test"):
+                if run_args.d_model is None: run_args.d_model = 256
+                if run_args.n_layers is None: run_args.n_layers = 4
+                if run_args.n_heads is None: run_args.n_heads = 8
+                print("[Instruct] Using --normal model defaults for eval (d_model=256, n_layers=4, n_heads=8).", file=sys.stderr)
             if run_args.dataset in ("opportunity_val", "opportunity_test", "opportunity_shifted_val", "opportunity_shifted_test", "synthetic_shifted_val", "synthetic_shifted_test", "regime_hsmm_val", "regime_hsmm_test"):
                 if run_args.d_model is None: run_args.d_model = 256
                 if run_args.n_layers is None: run_args.n_layers = 4
@@ -2176,7 +2203,11 @@ if __name__ == '__main__':
         
         models = ['standard', 'precision', 'precision_semantic']
         # (filename, friendly_name, data_dir_override or None)
-        if args.dataset in ("opportunity_val", "opportunity_test", "opportunity_shifted_val", "opportunity_shifted_test", "synthetic_shifted_val", "synthetic_shifted_test"):
+        if args.dataset in ("instruct_val", "instruct_test"):
+            datasets = [
+                (args.dataset, None, None, "Instruct")
+            ]
+        elif args.dataset in ("opportunity_val", "opportunity_test", "opportunity_shifted_val", "opportunity_shifted_test", "synthetic_shifted_val", "synthetic_shifted_test"):
             datasets = [
                 (args.dataset, None, None, "Shifted")
             ]
